@@ -19,6 +19,7 @@ use tower::ServiceExt;
 
 use crate::auth;
 use crate::proxy;
+use crate::settings::kanidm::KanidmSettings;
 use crate::settings::testcontainer::TestcontainerSettings;
 use crate::testcontainer::{
     parse_recover_account_password, start_containers, DevCredentials, TestcontainersHandle,
@@ -68,9 +69,66 @@ async fn container_router() -> (Router, TestcontainersHandle, DevCredentials) {
     (router, handle, credentials)
 }
 
+/// Router for tests that run against the run's own Kanidm when
+/// `KANIDM_URL` is set (CA from `KANIDM_CA_PATH`, passwords read from
+/// the files named by `KANIDM_ADMIN_PASSWORD_FILE` and
+/// `KANIDM_IDM_ADMIN_PASSWORD_FILE`), and against a fresh testcontainer
+/// otherwise. The handle is `None` when no container was started.
+// Stub awaiting the `test-env-kanidm` task's test module; nothing in this
+// branch calls it yet, so mark the (otherwise dead) definition explicitly.
+#[allow(dead_code)]
+pub(super) async fn env_or_container_router(
+) -> (Router, Option<TestcontainersHandle>, DevCredentials) {
+    match std::env::var("KANIDM_URL") {
+        Ok(url) => {
+            // Required in env mode: the CA file the server certificate is
+            // verified against. Absent, the client could not verify real
+            // TLS, so refuse to start (the spec forbids disabling
+            // verification).
+            let ca_path = match std::env::var("KANIDM_CA_PATH") {
+                Ok(ca_path) if !ca_path.is_empty() => ca_path,
+                _ => {
+                    panic!("KANIDM_URL is set but KANIDM_CA_PATH is not; the run must provide a CA to verify against")
+                }
+            };
+
+            let settings = KanidmSettings {
+                url,
+                ca_path: Some(ca_path),
+                verify_ca: true,
+            };
+            let credentials = DevCredentials {
+                admin_password: read_password_file("KANIDM_ADMIN_PASSWORD_FILE"),
+                idm_admin_password: read_password_file("KANIDM_IDM_ADMIN_PASSWORD_FILE"),
+            };
+
+            let state =
+                auth::app_state_from_settings(&settings).expect("app state from env settings");
+            let router = auth::handlers::routes()
+                .merge(proxy::handler::routes())
+                .with_state(state);
+            (router, None, credentials)
+        }
+        Err(_) => {
+            let (router, handle, credentials) = container_router().await;
+            (router, Some(handle), credentials)
+        }
+    }
+}
+
+/// Read a password file named by the named env var (trimmed of the
+/// trailing newline). Panics naming only the variable (never the
+/// password) when the var or file is missing.
+fn read_password_file(var: &str) -> String {
+    let path =
+        std::env::var(var).unwrap_or_else(|_| panic!("{var} is not set (KANIDM_URL mode)"));
+    let contents = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("{var} file not readable: {path}"));
+    contents.trim_end_matches('\n').to_string()
+}
+
 /// Log in through the real login handler and harvest the Set-Cookie
 /// header for subsequent proxied calls.
-async fn login(router: &Router, username: &str, password: &str) -> String {
+pub(super) async fn login(router: &Router, username: &str, password: &str) -> String {
     let response = router
         .clone()
         .oneshot(
@@ -96,7 +154,7 @@ async fn login(router: &Router, username: &str, password: &str) -> String {
 }
 
 /// Issue a proxied/auth request with the session cookie attached.
-fn request_with_cookie(method: &str, uri: &str, cookie: &str, body: Vec<u8>) -> Request<Body> {
+pub(super) fn request_with_cookie(method: &str, uri: &str, cookie: &str, body: Vec<u8>) -> Request<Body> {
     Request::builder()
         .method(method)
         .uri(uri)
@@ -107,7 +165,7 @@ fn request_with_cookie(method: &str, uri: &str, cookie: &str, body: Vec<u8>) -> 
 }
 
 /// Call the router and return (status, content-type, body bytes).
-async fn call(
+pub(super) async fn call(
     router: &Router,
     request: Request<Body>,
 ) -> (StatusCode, Option<String>, Vec<u8>) {
@@ -129,7 +187,7 @@ async fn call(
 }
 
 /// Call and parse the body as JSON.
-async fn call_json(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
+pub(super) async fn call_json(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let (status, _, body) = call(router, request).await;
     let value = serde_json::from_slice(&body).unwrap_or_else(|error| {
         panic!("response body is not JSON ({error}): {}", String::from_utf8_lossy(&body))

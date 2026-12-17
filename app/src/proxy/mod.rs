@@ -13,3 +13,8 @@ pub mod handler;
 // only exist when that subsystem is compiled in.
 #[cfg(all(test, feature = "testcontainer"))]
 mod integration;
+
+// Per-feature proxy test modules (proxy_<name>/ under tests/): build.rs
+// generates one gated `mod <name>_integration;` per directory, at
+// module level so the files' `super::integration` paths resolve.
+include!(concat!(env!("OUT_DIR"), "/proxy_test_modules.rs"));
