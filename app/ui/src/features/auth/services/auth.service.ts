@@ -66,13 +66,18 @@ class AuthService {
   /**
    * Initialize auth state. Safe to call from multiple components; the
    * underlying session request runs once. A 401 here simply means "not
-   * authenticated" (no cookie) and is not an error.
+   * authenticated" (no cookie) and is not an error. A backend failure
+   * (e.g. 502 kanidm_unreachable while Kanidm is down) also leaves the
+   * app in the unauthenticated state instead of rejecting every caller;
+   * the cached promise is cleared so a later init() can retry.
    */
   async init(): Promise<void> {
-    if (this.initPromise) {
-      return this.initPromise;
+    if (!this.initPromise) {
+      this.initPromise = this.restoreSession().catch(() => {
+        this.resetState();
+        this.initPromise = null;
+      });
     }
-    this.initPromise = this.restoreSession();
     return this.initPromise;
   }
 
@@ -199,13 +204,28 @@ class AuthService {
     await this.fetchProfile();
   }
 
-  /** Sign out: revoke server-side, then reset local state either way. */
+  /**
+   * Sign out: revoke the session server-side first and only reset the
+   * local state once that succeeded. A failed logout (e.g. 502 while
+   * Kanidm is unreachable) propagates to the caller so the UI can keep
+   * presenting the user as signed in and offer a retry — the HttpOnly
+   * session cookie is still valid in that case. A 401 means the session
+   * is already gone server-side, which is a successful sign-out.
+   */
   async signOut(): Promise<void> {
     try {
-      await apiFetch<void>('/api/auth/logout', { method: 'POST' });
-    } finally {
-      this.resetState();
+      await apiFetch<void>('/api/auth/logout', {
+        method: 'POST',
+        ignoreSessionExpired: true,
+      });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        this.resetState();
+        return;
+      }
+      throw error;
     }
+    this.resetState();
   }
 
   /** Step-up reauth; refreshes the write window from the response. */

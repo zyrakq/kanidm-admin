@@ -12,27 +12,40 @@
 // (different major). Always answers 200 JSON — the payload carries the
 // outcome, including `unreachable`.
 //
-// The response also carries `kanidmUrl` — the effective Kanidm base URL
-// as resolved at startup (container mode rewrites the configured value).
-// The UI needs it to build credential-reset links: the proxy does not
-// forward generic /ui/* pages, so those links must point at the Kanidm
-// server origin directly.
+// The response carries `kanidmUrl` — the effective Kanidm base URL as
+// resolved at startup (container mode rewrites the configured value) —
+// ONLY when the request presents a valid, active session cookie. The
+// signed-in UI needs it to build credential-reset links (the proxy does
+// not forward generic /ui/* pages, so those links must point at the
+// Kanidm server origin directly), but the endpoint is unauthenticated, so
+// anonymous callers must not learn the Kanidm URL (KA-11). The probe
+// result is cached for a few seconds (KA-30) so unauthenticated callers
+// cannot fan out one upstream probe per request.
 //
 // /api/health stays a plain "OK" liveness probe and is not touched.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::extract::State;
+use axum::http::{header, HeaderMap};
 use axum::Json;
 use serde::Serialize;
+use time::OffsetDateTime;
 
+use crate::auth::cookie::extract_session_token;
+use crate::auth::token::{decode_user_auth_token, is_active};
 use crate::settings::kanidm::KanidmSettings;
 
 /// Total ping timeout. /api/status must answer in ~3s even when Kanidm
 /// is unresponsive, so the footer never hangs on a dead server.
 const PING_TIMEOUT_SECS: u64 = 3;
+
+/// How long a probe outcome is cached before a new upstream probe is
+/// made. Unauthenticated callers share one cached result instead of
+/// triggering a probe each (KA-11 / KA-30).
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// `X-KANIDM-VERSION` header that Kanidm's version middleware sets on
 /// every response, carrying its server version (e.g. `1.11.2`). Header
@@ -42,7 +55,7 @@ const KVERSION_HEADER: &str = "x-kanidm-version";
 /// Fallback for the compile-time client version when build.rs could not
 /// extract it from Cargo.lock. Keep in sync with the kanidm_client
 /// version in the workspace Cargo.toml.
-const FALLBACK_CLIENT_VERSION: &str = "1.11.2";
+const FALLBACK_CLIENT_VERSION: &str = "1.12.4";
 
 /// Compile-time kanidm_client version (from Cargo.lock via build.rs).
 pub fn client_version() -> &'static str {
@@ -82,7 +95,7 @@ pub fn parse_version(value: &str) -> Option<Version> {
 
 /// Half-width of the advertised compatibility band, in Kanidm minor
 /// versions, around the compile-time kanidm_client version. A build
-/// pinned to kanidm_client 1.11 therefore treats server minors 1.10–1.12
+/// pinned to kanidm_client 1.12 therefore treats server minors 1.11–1.13
 /// as the tested range. Bump the pinned client in Cargo.toml, verify the
 /// app against the server versions it claims to cover, and only then
 /// widen this span.
@@ -112,8 +125,8 @@ pub fn version_state(client: &Version, server: &Version) -> StatusState {
     }
 }
 
-/// The advertised band as a human-readable string, e.g. "1.10 – 1.12"
-/// for a pinned client on 1.11.x. Rendered by the UI's version banner
+/// The advertised band as a human-readable string, e.g. "1.11 – 1.13"
+/// for a pinned client on 1.12.x. Rendered by the UI's version banner
 /// so operators can see which server range this build claims to cover.
 /// Clamped at minor 0 when the pinned client sits on the first minor.
 pub fn supported_range(client: &Version) -> String {
@@ -148,10 +161,12 @@ pub struct StatusResponse {
     /// client versions are known, i.e. the comparison actually happened.
     pub supported_range: Option<String>,
     /// Effective Kanidm base URL, e.g. `https://idm.example.com:8443`.
-    /// Always present: the [kanidm] url section is required, and
-    /// container mode has already substituted the URL by the time the
-    /// probe is built.
-    pub kanidm_url: String,
+    /// Included ONLY when the request carries a valid, active session
+    /// cookie (the signed-in SPA needs it for credential-reset links);
+    /// omitted from the JSON entirely for anonymous callers so the
+    /// unauthenticated endpoint does not disclose the Kanidm origin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kanidm_url: Option<String>,
     /// Whether the standalone customization page is enabled
     /// ([customization.page.enabled]). The SPA reads it to show the
     /// footer "Design" link and to guard the /design route.
@@ -207,6 +222,11 @@ fn build_reqwest_client(
 ) -> Result<reqwest::Client, Box<dyn std::error::Error + Send + Sync>> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(PING_TIMEOUT_SECS))
+        // Do not follow upstream redirects (KA-06 / KA-30): the probe only
+        // needs to see the status of the configured URL, and following a
+        // redirect from an unauthenticated route would let the app server
+        // be used as an SSRF pivot to an internal host.
+        .redirect(reqwest::redirect::Policy::none())
         // verify_ca = false is a development-only escape hatch, the same
         // as in auth::ops::client_builder_from_settings.
         .danger_accept_invalid_certs(!settings.verify_ca);
@@ -259,21 +279,71 @@ pub fn probe_from_settings(
 // Handler
 // ---------------------------------------------------------------------------
 
-/// State for the status handler: the Kanidm probe plus the static
-/// feature flags resolved from settings at startup.
+/// State for the status handler: the Kanidm probe, the static feature
+/// flags resolved from settings at startup, and a short-lived cache of the
+/// last probe outcome.
 #[derive(Clone)]
 pub struct StatusAppState {
     pub probe: Arc<dyn KanidmStatusProbe>,
     /// [customization] page.enabled, resolved once in main.
     pub customization_page: bool,
+    /// Last probe outcome plus the instant it was taken; shared across
+    /// requests so unauthenticated callers cannot trigger one upstream
+    /// probe each (KA-11 / KA-30).
+    pub cache: Arc<tokio::sync::Mutex<Option<(Instant, ProbeOutcome)>>>,
+}
+
+impl StatusAppState {
+    pub fn new(probe: Arc<dyn KanidmStatusProbe>, customization_page: bool) -> Self {
+        Self {
+            probe,
+            customization_page,
+            cache: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+}
+
+/// Run the probe at most once per [`PROBE_CACHE_TTL`]. The mutex is held
+/// across the await so concurrent callers wait for a single in-flight
+/// probe instead of each issuing their own.
+async fn cached_probe(state: &StatusAppState) -> ProbeOutcome {
+    let mut guard = state.cache.lock().await;
+    if let Some((taken_at, outcome)) = *guard {
+        if taken_at.elapsed() < PROBE_CACHE_TTL {
+            return outcome;
+        }
+    }
+    let outcome = state.probe.probe().await;
+    *guard = Some((Instant::now(), outcome));
+    outcome
+}
+
+/// True when the request carries a session cookie whose token decodes
+/// locally to a still-active UserAuthToken. No Kanidm call is made — the
+/// token payload's expiry is enough to decide whether to include the
+/// Kanidm URL in the status payload.
+fn request_has_active_session(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(extract_session_token)
+        .and_then(|token| decode_user_auth_token(token).ok())
+        .map(|uat| is_active(&uat, OffsetDateTime::now_utc()))
+        .unwrap_or(false)
 }
 
 /// GET /api/status — always 200; the `state` field carries the outcome.
-pub async fn status_handler(State(state): State<StatusAppState>) -> Json<StatusResponse> {
+/// `kanidmUrl` is included only for callers with a valid, active session.
+pub async fn status_handler(
+    State(state): State<StatusAppState>,
+    headers: HeaderMap,
+) -> Json<StatusResponse> {
+    let outcome = cached_probe(&state).await;
+    let include_url = request_has_active_session(&headers);
     Json(compute_response(
         client_version(),
-        state.probe.probe().await,
-        state.probe.kanidm_url(),
+        outcome,
+        include_url.then(|| state.probe.kanidm_url()),
         state.customization_page,
     ))
 }
@@ -284,11 +354,11 @@ pub async fn status_handler(State(state): State<StatusAppState>) -> Json<StatusR
 fn compute_response(
     client_version: &str,
     outcome: ProbeOutcome,
-    kanidm_url: &str,
+    kanidm_url: Option<&str>,
     customization_page: bool,
 ) -> StatusResponse {
     let client_version = client_version.to_string();
-    let kanidm_url = kanidm_url.to_string();
+    let kanidm_url = kanidm_url.map(str::to_string);
 
     if !outcome.reachable {
         return StatusResponse {
@@ -439,23 +509,23 @@ mod tests {
         let response = compute_response(
             "1.11.1",
             outcome(false, Some("1.11.1")),
-            TEST_KANIDM_URL,
+            Some(TEST_KANIDM_URL),
             true,
         );
         assert_eq!(response.state, StatusState::Unreachable);
         assert_eq!(response.server_version, None);
         assert_eq!(response.client_version, "1.11.1");
-        assert_eq!(response.kanidm_url, TEST_KANIDM_URL);
+        assert_eq!(response.kanidm_url.as_deref(), Some(TEST_KANIDM_URL));
     }
 
     #[test]
     fn compute_response_alive_without_header_skips_version_check() {
         let response =
-            compute_response("1.11.1", outcome(true, None), TEST_KANIDM_URL, true);
+            compute_response("1.11.1", outcome(true, None), Some(TEST_KANIDM_URL), true);
         assert_eq!(response.state, StatusState::Alive);
         assert_eq!(response.server_version, None);
         assert_eq!(response.supported_range, None);
-        assert_eq!(response.kanidm_url, TEST_KANIDM_URL);
+        assert_eq!(response.kanidm_url.as_deref(), Some(TEST_KANIDM_URL));
     }
 
     #[test]
@@ -463,7 +533,7 @@ mod tests {
         let response = compute_response(
             "1.11.1",
             outcome(true, Some("1.11.0")),
-            TEST_KANIDM_URL,
+            Some(TEST_KANIDM_URL),
             true,
         );
         assert_eq!(response.state, StatusState::Alive);
@@ -476,7 +546,7 @@ mod tests {
         let response = compute_response(
             "1.11.1",
             outcome(true, Some("1.12.0")),
-            TEST_KANIDM_URL,
+            Some(TEST_KANIDM_URL),
             true,
         );
         assert_eq!(response.state, StatusState::Alive);
@@ -487,7 +557,7 @@ mod tests {
         let response = compute_response(
             "1.11.1",
             outcome(true, Some("1.13.0")),
-            TEST_KANIDM_URL,
+            Some(TEST_KANIDM_URL),
             true,
         );
         assert_eq!(response.state, StatusState::VersionWarning);
@@ -501,7 +571,7 @@ mod tests {
         let response = compute_response(
             "2.0.0",
             outcome(true, Some("1.11.1")),
-            TEST_KANIDM_URL,
+            Some(TEST_KANIDM_URL),
             true,
         );
         assert_eq!(response.state, StatusState::VersionConflict);
@@ -514,7 +584,7 @@ mod tests {
         let response = compute_response(
             "1.11.1",
             outcome(true, Some("2.0.0")),
-            TEST_KANIDM_URL,
+            Some(TEST_KANIDM_URL),
             true,
         );
         assert_eq!(response.state, StatusState::VersionConflict);
@@ -525,7 +595,7 @@ mod tests {
         let response = compute_response(
             "unknown",
             outcome(true, Some("1.11.2")),
-            TEST_KANIDM_URL,
+            Some(TEST_KANIDM_URL),
             true,
         );
         assert_eq!(response.state, StatusState::Alive);
@@ -555,24 +625,26 @@ mod tests {
     fn router_with(outcome: ProbeOutcome) -> Router {
         Router::new().route(
             "/api/status",
-            get(status_handler).with_state(StatusAppState {
-                probe: Arc::new(MockProbe {
+            get(status_handler).with_state(StatusAppState::new(
+                Arc::new(MockProbe {
                     outcome,
                     url: TEST_KANIDM_URL.to_string(),
                 }),
-                customization_page: true,
-            }),
+                true,
+            )),
         )
     }
 
-    async fn get_status(outcome: ProbeOutcome) -> serde_json::Value {
+    async fn get_status_with_cookie(
+        outcome: ProbeOutcome,
+        cookie: Option<&str>,
+    ) -> serde_json::Value {
+        let mut builder = Request::builder().uri("/api/status");
+        if let Some(cookie) = cookie {
+            builder = builder.header(axum::http::header::COOKIE, cookie);
+        }
         let response = router_with(outcome)
-            .oneshot(
-                Request::builder()
-                    .uri("/api/status")
-                    .body(Body::empty())
-                    .expect("build request"),
-            )
+            .oneshot(builder.body(Body::empty()).expect("build request"))
             .await
             .expect("router call");
         assert_eq!(response.status(), StatusCode::OK);
@@ -580,6 +652,10 @@ mod tests {
             .await
             .expect("read body");
         serde_json::from_slice(&bytes).expect("parse json body")
+    }
+
+    async fn get_status(outcome: ProbeOutcome) -> serde_json::Value {
+        get_status_with_cookie(outcome, None).await
     }
 
     #[tokio::test]
@@ -601,11 +677,96 @@ mod tests {
         assert_eq!(body["state"], json!("alive"));
         assert_eq!(body["serverVersion"], json!(server));
         assert_eq!(body["supportedRange"], json!(expected_range));
-        assert_eq!(body["kanidmUrl"], json!(TEST_KANIDM_URL));
+        // Anonymous request: the Kanidm URL must NOT be disclosed.
+        assert!(
+            body.get("kanidmUrl").is_none(),
+            "anonymous status response must omit kanidmUrl: {body}"
+        );
         assert_eq!(body["customizationPage"], json!(true));
         assert!(
             body["clientVersion"].as_str().is_some_and(|v| !v.is_empty()),
             "clientVersion must be a non-empty string: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handler_includes_kanidm_url_for_valid_session_cookie() {
+        let token = crate::auth::token::test_support::fixture_token(
+            "idm_admin@example.com",
+            Some(time::OffsetDateTime::now_utc() + time::Duration::minutes(10)),
+            kanidm_proto::internal::UatPurpose::ReadOnly,
+        );
+        let cookie = format!("{}={token}", crate::auth::cookie::SESSION_COOKIE_NAME);
+        let body = get_status_with_cookie(outcome(true, Some("1.11.1")), Some(&cookie)).await;
+        assert_eq!(body["kanidmUrl"], json!(TEST_KANIDM_URL));
+    }
+
+    #[tokio::test]
+    async fn handler_omits_kanidm_url_for_expired_or_garbage_cookie() {
+        let expired = crate::auth::token::test_support::fixture_token(
+            "idm_admin@example.com",
+            Some(time::OffsetDateTime::now_utc() - time::Duration::minutes(10)),
+            kanidm_proto::internal::UatPurpose::ReadOnly,
+        );
+        let name = crate::auth::cookie::SESSION_COOKIE_NAME;
+        for cookie in [
+            format!("{name}={expired}"),
+            format!("{name}=not-a-jws"),
+            "other_cookie=xyz".to_string(),
+        ] {
+            let body = get_status_with_cookie(outcome(true, Some("1.11.1")), Some(&cookie)).await;
+            assert!(
+                body.get("kanidmUrl").is_none(),
+                "cookie {cookie:?} must not yield kanidmUrl: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_result_is_cached_across_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProbe {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl KanidmStatusProbe for CountingProbe {
+            async fn probe(&self) -> ProbeOutcome {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                outcome(true, Some("1.11.1"))
+            }
+
+            fn kanidm_url(&self) -> &str {
+                TEST_KANIDM_URL
+            }
+        }
+
+        let probe = Arc::new(CountingProbe {
+            calls: AtomicUsize::new(0),
+        });
+        let router = Router::new().route(
+            "/api/status",
+            get(status_handler).with_state(StatusAppState::new(probe.clone(), true)),
+        );
+
+        for _ in 0..3 {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/status")
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("router call");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            probe.calls.load(Ordering::SeqCst),
+            1,
+            "three requests within the TTL must trigger a single upstream probe"
         );
     }
 
@@ -616,13 +777,13 @@ mod tests {
         let response = Router::new()
             .route(
                 "/api/status",
-                get(status_handler).with_state(StatusAppState {
-                    probe: Arc::new(MockProbe {
+                get(status_handler).with_state(StatusAppState::new(
+                    Arc::new(MockProbe {
                         outcome: outcome(true, Some("1.11.1")),
                         url: TEST_KANIDM_URL.to_string(),
                     }),
-                    customization_page: false,
-                }),
+                    false,
+                )),
             )
             .oneshot(
                 Request::builder()

@@ -75,7 +75,9 @@ export class PersonCredentialsTab extends LitElement {
     }
     this.loading = true;
     try {
-      const status = await personService.credentialStatus(this.id);
+      const status = await authService.withStepUp(() =>
+        personService.credentialStatus(this.id)
+      );
       this.creds = status.creds ?? [];
     } catch {
       notificationService.error(msg('Failed to load credential status.'));

@@ -23,20 +23,40 @@
 // on every page load and they must never fail (or log console errors).
 // Image slots keep the 404.
 //
-// Caveat (accepted in the design): endpoints are unauthenticated until
-// the real Kanidm OIDC integration lands.
+// Authentication (KA-01): every mutating handler is gated by
+// `require_write_privilege` — a valid, active session cookie (401
+// `session_expired` envelope + cookie clear otherwise) and an active
+// write window in that session's purpose (403 `reauth_required`), the
+// same precheck the proxy applies to writes. The read-only manifest and
+// the asset-serving routes stay public: the site header logo, login
+// page, favicon and theme-override <link> elements resolve their
+// overrides on every page load without a session.
+//
+// The management router also caps the request body at
+// `max_size_bytes + 64 KiB` (`DefaultBodyLimit`) and the upload
+// handlers read the multipart field in chunks bounded by
+// `max_size_bytes`, so an oversized upload is rejected early instead
+// of being buffered (KA-08).
 
 use std::sync::Arc;
 
 use axum::{
-    extract::{Multipart, Path, State},
-    http::{header, StatusCode},
+    extract::{
+        multipart::{Field, MultipartError},
+        DefaultBodyLimit, Multipart, Path, State,
+    },
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
     Json, Router,
 };
+use kanidm_proto::internal::PrivilegesActive;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
+use crate::auth::error::{ApiError, ApiErrorCode};
+use crate::auth::handlers::{cookie_token, expired_response};
+use crate::auth::token::{decode_user_auth_token, is_active, write_privilege};
 use crate::customization::store::{self, CustomizationStore, Slot, SlotEntry, StoreError, ThemeMode};
 
 pub type CustomizationState = Arc<CustomizationStore>;
@@ -52,6 +72,11 @@ const CSS_PLACEHOLDER: &str = "/* custom styles */";
 /// The read-only manifest is NOT here: it lives in `serving_router`
 /// because image overrides resolve through it on every page load.
 pub fn management_router(store: CustomizationState) -> Router {
+    // Multipart framing (boundary, part headers) needs headroom beyond
+    // the upload bytes themselves; 64 KiB is far more than the few
+    // hundred bytes a single `file` part adds.
+    let body_limit = (store.max_size_bytes().max(0) as usize)
+        .saturating_add(BODY_LIMIT_SLACK_BYTES);
     Router::new()
         .route(
             "/api/customization/{slot}",
@@ -66,7 +91,82 @@ pub fn management_router(store: CustomizationState) -> Router {
             delete(delete_variant_handler),
         )
         .route("/api/customization/theme/{mode}", put(select_variant_handler))
+        // Reject oversized bodies early (413) before any parsing: the
+        // per-field streaming limit below still applies to the payload.
+        .layer(DefaultBodyLimit::max(body_limit))
         .with_state(store)
+}
+
+/// Extra request-body headroom over the per-upload size limit, for
+/// multipart framing.
+const BODY_LIMIT_SLACK_BYTES: usize = 64 * 1024;
+
+/// Session + write-privilege gate shared by every mutating handler
+/// (KA-01). Returns the response to send when the request is not
+/// authorized:
+///
+/// * no cookie / malformed token / expired session → the shared 401
+///   `session_expired` envelope with the stale cookie cleared
+///   (`auth::handlers::expired_response`), so the SPA's 401 handling
+///   kicks in;
+/// * active session without a live write window → 403
+///   `reauth_required`, the same shape the proxy returns for writes,
+///   so the SPA's step-up modal runs.
+///
+/// Kanidm remains the authorization authority for what the session may
+/// do; this gate closes the previously unauthenticated write surface.
+/// The local token is decoded without signature verification (see
+/// auth/token.rs): every proxied call re-verifies it at Kanidm, so a
+/// forged token can only affect the caller's own session.
+fn require_write_privilege(headers: &HeaderMap) -> Result<(), Response> {
+    let Some(token) = cookie_token(headers) else {
+        return Err(expired_response());
+    };
+    let Ok(uat) = decode_user_auth_token(token) else {
+        return Err(expired_response());
+    };
+    let now = OffsetDateTime::now_utc();
+    if !is_active(&uat, now) {
+        return Err(expired_response());
+    }
+    if !matches!(write_privilege(&uat, now), PrivilegesActive::True) {
+        return Err(ApiError::new(
+            ApiErrorCode::ReauthRequired,
+            "This operation requires elevated privileges. Re-authenticate to continue.",
+        )
+        .into_response());
+    }
+    Ok(())
+}
+
+/// Read one multipart field in chunks, enforcing `limit` bytes without
+/// buffering more than that (KA-08). `StoreError::TooLarge` (→ 400) is
+/// returned as soon as the accumulated size would exceed the limit.
+async fn read_field_limited(
+    field: &mut Field<'_>,
+    limit: i64,
+) -> Result<Vec<u8>, CustomizationApiError> {
+    let limit = limit.max(0) as usize;
+    let mut data: Vec<u8> = Vec::new();
+    loop {
+        let chunk = field
+            .chunk()
+            .await
+            .map_err(CustomizationApiError::from_multipart_error)?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        let new_len = data.len().saturating_add(chunk.len());
+        if new_len > limit {
+            return Err(StoreError::TooLarge {
+                size: new_len,
+                limit: limit as i64,
+            }
+            .into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
 }
 
 /// Asset-serving endpoints: `GET /customization/{slot}` and the
@@ -96,6 +196,25 @@ impl CustomizationApiError {
             status: StatusCode::BAD_REQUEST,
             code: "validation_error",
             message: message.into(),
+        }
+    }
+
+    /// Map a multipart read error. A body-limit failure (the
+    /// `DefaultBodyLimit` layer on the management router, i.e. a request
+    /// larger than `max_size_bytes + 64 KiB`) keeps its 413 status so the
+    /// client sees an early Payload Too Large; every other framing error
+    /// is a 400.
+    fn from_multipart_error(err: MultipartError) -> Self {
+        let status = err.status();
+        let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+            "Upload request body is too large.".to_string()
+        } else {
+            "Malformed multipart body.".to_string()
+        };
+        Self {
+            status,
+            code: "validation_error",
+            message,
         }
     }
 
@@ -138,6 +257,13 @@ impl From<StoreError> for CustomizationApiError {
                 code: "not_found",
                 message: format!("Unknown theme variant '{name}'."),
             },
+            StoreError::InvalidSvg { message } => Self::bad_request(format!(
+                "SVG upload rejected: {message}"
+            )),
+            StoreError::InvalidImage { message } => Self::bad_request(message),
+            StoreError::VariantLimit { mode, limit } => Self::bad_request(format!(
+                "The {mode} theme already has {limit} variants; delete one before uploading another."
+            )),
             StoreError::Io(e) => {
                 tracing::error!("customization storage failure: {e}");
                 Self {
@@ -215,27 +341,40 @@ async fn manifest_handler(State(store): State<CustomizationState>) -> Json<Manif
 
 async fn upload_handler(
     State(store): State<CustomizationState>,
+    headers: HeaderMap,
     Path(slot): Path<String>,
-    mut multipart: Multipart,
-) -> Result<Json<SlotEntryDto>, CustomizationApiError> {
-    let slot = Slot::parse(&slot).ok_or_else(CustomizationApiError::not_found)?;
+    multipart: Multipart,
+) -> Response {
+    if let Err(response) = require_write_privilege(&headers) {
+        return response;
+    }
+    match upload_slot(store, slot, multipart).await {
+        Ok(entry) => Json(entry).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
 
-    while let Some(field) = multipart
+async fn upload_slot(
+    store: CustomizationState,
+    slot: String,
+    mut multipart: Multipart,
+) -> Result<SlotEntryDto, CustomizationApiError> {
+    let slot = Slot::parse(&slot).ok_or_else(CustomizationApiError::not_found)?;
+    let limit = store.max_size_bytes();
+
+    while let Some(mut field) = multipart
         .next_field()
         .await
-        .map_err(|_| CustomizationApiError::bad_request("Malformed multipart body."))?
+        .map_err(CustomizationApiError::from_multipart_error)?
     {
         if field.name() == Some("file") {
             let content_type = field
                 .content_type()
                 .map(str::to_string)
                 .unwrap_or_default();
-            let data = field
-                .bytes()
-                .await
-                .map_err(|_| CustomizationApiError::bad_request("Upload body could not be read."))?;
+            let data = read_field_limited(&mut field, limit).await?;
             let entry = store.store(slot, &content_type, &data)?;
-            return Ok(Json(entry.into()));
+            return Ok(entry.into());
         }
     }
 
@@ -246,11 +385,21 @@ async fn upload_handler(
 
 async fn delete_handler(
     State(store): State<CustomizationState>,
+    headers: HeaderMap,
     Path(slot): Path<String>,
-) -> Result<StatusCode, CustomizationApiError> {
-    let slot = Slot::parse(&slot).ok_or_else(CustomizationApiError::not_found)?;
-    store.remove(slot)?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Response {
+    if let Err(response) = require_write_privilege(&headers) {
+        return response;
+    }
+    let result = (|| -> Result<StatusCode, CustomizationApiError> {
+        let slot = Slot::parse(&slot).ok_or_else(CustomizationApiError::not_found)?;
+        store.remove(slot)?;
+        Ok(StatusCode::NO_CONTENT)
+    })();
+    match result {
+        Ok(status) => status.into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 #[derive(Serialize)]
@@ -260,14 +409,30 @@ struct VariantNameDto {
 
 async fn upload_variant_handler(
     State(store): State<CustomizationState>,
+    headers: HeaderMap,
     Path(mode): Path<String>,
+    multipart: Multipart,
+) -> Response {
+    if let Err(response) = require_write_privilege(&headers) {
+        return response;
+    }
+    match upload_variant(store, mode, multipart).await {
+        Ok(name) => Json(name).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn upload_variant(
+    store: CustomizationState,
+    mode: String,
     mut multipart: Multipart,
-) -> Result<Json<VariantNameDto>, CustomizationApiError> {
+) -> Result<VariantNameDto, CustomizationApiError> {
     let mode = ThemeMode::parse(&mode).ok_or_else(CustomizationApiError::not_found)?;
-    while let Some(field) = multipart
+    let limit = store.max_size_bytes();
+    while let Some(mut field) = multipart
         .next_field()
         .await
-        .map_err(|_| CustomizationApiError::bad_request("Malformed multipart body."))?
+        .map_err(CustomizationApiError::from_multipart_error)?
     {
         if field.name() == Some("file") {
             let content_type = field
@@ -275,17 +440,14 @@ async fn upload_variant_handler(
                 .map(str::to_string)
                 .unwrap_or_default();
             let file_name = field.file_name().unwrap_or_default().to_string();
-            let data = field
-                .bytes()
-                .await
-                .map_err(|_| CustomizationApiError::bad_request("Upload body could not be read."))?;
+            let data = read_field_limited(&mut field, limit).await?;
             if file_name.is_empty() {
                 return Err(CustomizationApiError::bad_request(
                     "Multipart field 'file' must carry a file name ending in '.css'.",
                 ));
             }
             let name = store.store_variant(mode, &file_name, &content_type, &data)?;
-            return Ok(Json(VariantNameDto { name }));
+            return Ok(VariantNameDto { name });
         }
     }
 
@@ -301,28 +463,48 @@ struct SelectBody {
 
 async fn select_variant_handler(
     State(store): State<CustomizationState>,
+    headers: HeaderMap,
     Path(mode): Path<String>,
     Json(body): Json<SelectBody>,
-) -> Result<StatusCode, CustomizationApiError> {
-    let mode = ThemeMode::parse(&mode).ok_or_else(CustomizationApiError::not_found)?;
-    // Selecting a variant that is not on disk is a request-body
-    // validation error (400), unlike deleting one (404).
-    store.select_variant(mode, body.name).map_err(|e| match e {
-        StoreError::UnknownVariant { name } => {
-            CustomizationApiError::bad_request(format!("Unknown theme variant '{name}'."))
-        }
-        other => other.into(),
-    })?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Response {
+    if let Err(response) = require_write_privilege(&headers) {
+        return response;
+    }
+    let result = (|| -> Result<StatusCode, CustomizationApiError> {
+        let mode = ThemeMode::parse(&mode).ok_or_else(CustomizationApiError::not_found)?;
+        // Selecting a variant that is not on disk is a request-body
+        // validation error (400), unlike deleting one (404).
+        store.select_variant(mode, body.name).map_err(|e| match e {
+            StoreError::UnknownVariant { name } => {
+                CustomizationApiError::bad_request(format!("Unknown theme variant '{name}'."))
+            }
+            other => other.into(),
+        })?;
+        Ok(StatusCode::NO_CONTENT)
+    })();
+    match result {
+        Ok(status) => status.into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 async fn delete_variant_handler(
     State(store): State<CustomizationState>,
+    headers: HeaderMap,
     Path((mode, name)): Path<(String, String)>,
-) -> Result<StatusCode, CustomizationApiError> {
-    let mode = ThemeMode::parse(&mode).ok_or_else(CustomizationApiError::not_found)?;
-    store.remove_variant(mode, &name)?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Response {
+    if let Err(response) = require_write_privilege(&headers) {
+        return response;
+    }
+    let result = (|| -> Result<StatusCode, CustomizationApiError> {
+        let mode = ThemeMode::parse(&mode).ok_or_else(CustomizationApiError::not_found)?;
+        store.remove_variant(mode, &name)?;
+        Ok(StatusCode::NO_CONTENT)
+    })();
+    match result {
+        Ok(status) => status.into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 async fn serve_handler(
@@ -388,6 +570,67 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    use crate::auth::cookie::SESSION_COOKIE_NAME;
+    use crate::auth::token::test_support::fixture_token;
+    use kanidm_proto::internal::UatPurpose;
+    use time::Duration;
+
+    /// A minimal valid PNG payload (the 8-byte signature).
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    /// Session token with a live write window — the shape the SPA has
+    /// after re-authentication.
+    fn live_write_token() -> String {
+        let now = OffsetDateTime::now_utc();
+        fixture_token(
+            "idm_admin@example.com",
+            Some(now + Duration::hours(1)),
+            UatPurpose::ReadWrite {
+                expiry: Some(now + Duration::minutes(5)),
+            },
+        )
+    }
+
+    /// Session token whose session is still active but whose write window
+    /// has already elapsed (write_privilege → ReauthRequired).
+    fn stale_window_token() -> String {
+        let now = OffsetDateTime::now_utc();
+        fixture_token(
+            "idm_admin@example.com",
+            Some(now + Duration::hours(1)),
+            UatPurpose::ReadWrite {
+                expiry: Some(now - Duration::minutes(5)),
+            },
+        )
+    }
+
+    /// Read-only session (write_privilege → False).
+    fn read_only_token() -> String {
+        let now = OffsetDateTime::now_utc();
+        fixture_token(
+            "idm_admin@example.com",
+            Some(now + Duration::hours(1)),
+            UatPurpose::ReadOnly,
+        )
+    }
+
+    /// Session token that has already expired.
+    fn expired_token() -> String {
+        let now = OffsetDateTime::now_utc();
+        fixture_token(
+            "idm_admin@example.com",
+            Some(now - Duration::minutes(5)),
+            UatPurpose::ReadWrite {
+                expiry: Some(now - Duration::minutes(10)),
+            },
+        )
+    }
+
+    /// `Cookie` header value carrying the session token.
+    fn session_cookie(token: &str) -> String {
+        format!("{SESSION_COOKIE_NAME}={token}")
+    }
+
     fn app() -> (Router, tempfile::TempDir) {
         app_with_config("", "")
     }
@@ -409,17 +652,21 @@ mod tests {
         variant_multipart_body("override", content_type, payload)
     }
 
-    /// Multipart body carrying a file name (theme variants).
+    /// Multipart body carrying a file name (theme variants). The payload
+    /// is spliced in as raw bytes so binary uploads (PNG) survive
+    /// byte-for-byte.
     fn variant_multipart_body(file_name: &str, content_type: &str, payload: &[u8]) -> (String, Body) {
         let boundary = "customizationboundary";
-        let body = format!(
-            "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fn}\"\r\n\
-             Content-Type: {ct}\r\n\r\n{payload}\r\n--{b}--\r\n",
-            b = boundary,
-            fn = file_name,
-            ct = content_type,
-            payload = String::from_utf8_lossy(payload),
+        let mut body: Vec<u8> = Vec::with_capacity(payload.len() + 256);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            )
+            .as_bytes(),
         );
+        body.extend_from_slice(payload);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let headers = format!("Content-Type: multipart/form-data; boundary={boundary}\r\n");
         (headers, Body::from(body))
     }
@@ -432,6 +679,41 @@ mod tests {
             .unwrap()
     }
 
+    /// Request to a mutating endpoint carrying a live write-window cookie.
+    fn req_auth(method: &str, uri: &str) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("cookie", session_cookie(&live_write_token()))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// Multipart request; `cookie: None` sends no session cookie at all.
+    async fn send_multipart_cookie(
+        app: Router,
+        method: &str,
+        uri: &str,
+        file_name: &str,
+        content_type: &str,
+        payload: &[u8],
+        cookie: Option<&str>,
+    ) -> axum::http::Response<axum::body::Body> {
+        let (headers, body) = variant_multipart_body(file_name, content_type, payload);
+        let mut builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                "content-type",
+                headers.trim_start_matches("Content-Type: ").trim_end(),
+            );
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        app.oneshot(builder.body(body).unwrap()).await.unwrap()
+    }
+
+    /// Multipart request authenticated with a live write window.
     async fn send_multipart(
         app: Router,
         method: &str,
@@ -440,33 +722,32 @@ mod tests {
         content_type: &str,
         payload: &[u8],
     ) -> axum::http::Response<axum::body::Body> {
-        let (headers, body) = variant_multipart_body(file_name, content_type, payload);
-        app.oneshot(
-            axum::http::Request::builder()
-                .method(method)
-                .uri(uri)
-                .header(
-                    "content-type",
-                    headers.trim_start_matches("Content-Type: ").trim_end(),
-                )
-                .body(body)
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+        let cookie = session_cookie(&live_write_token());
+        send_multipart_cookie(app, method, uri, file_name, content_type, payload, Some(&cookie)).await
     }
 
+    async fn put_json_cookie(
+        app: Router,
+        uri: &str,
+        body: &str,
+        cookie: Option<&str>,
+    ) -> axum::http::Response<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        app.oneshot(builder.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    /// JSON selection request authenticated with a live write window.
     async fn put_json(app: Router, uri: &str, body: &str) -> axum::http::Response<axum::body::Body> {
-        app.oneshot(
-            axum::http::Request::builder()
-                .method("PUT")
-                .uri(uri)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+        let cookie = session_cookie(&live_write_token());
+        put_json_cookie(app, uri, body, Some(&cookie)).await
     }
 
     async fn body_string(res: axum::http::Response<axum::body::Body>) -> String {
@@ -498,19 +779,60 @@ mod tests {
             "/api/customization/logo-light",
             "override",
             "image/svg+xml",
-            b"<svg><script>x</script></svg>",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><path d="M0 0"/></svg>"#,
         )
         .await;
         assert_eq!(res.status(), StatusCode::OK);
-        // Serve returns sanitized SVG with no-cache; delete → 404.
+        // Serve returns the sanitized SVG (event handler gone) with
+        // no-cache; delete → 404.
         let res = app.clone().oneshot(req("GET", "/customization/logo-light")).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()["cache-control"], "no-cache");
-        assert!(!body_string(res).await.contains("script"));
-        let res = app.clone().oneshot(req("DELETE", "/api/customization/logo-light")).await.unwrap();
+        let served = body_string(res).await;
+        assert_eq!(
+            served,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>"#
+        );
+        assert!(!served.contains("onload"));
+        let res = app.clone().oneshot(req_auth("DELETE", "/api/customization/logo-light")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         let res = app.oneshot(req("GET", "/customization/logo-light")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn svg_upload_with_active_content_is_400() {
+        let (app, _dir) = app();
+        let res = send_multipart(
+            app,
+            "PUT",
+            "/api/customization/logo-light",
+            "override",
+            "image/svg+xml",
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body = body_string(res).await;
+        assert!(body.contains("script"), "body: {body}");
+    }
+
+    #[tokio::test]
+    async fn png_upload_must_carry_png_magic_bytes() {
+        let (app, _dir) = app();
+        // A text payload claimed as PNG is rejected.
+        let res = send_multipart(app.clone(), "PUT", "/api/customization/logo-light", "override", "image/png", b"<html>not png</html>").await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // A real PNG signature is accepted and round-trips verbatim.
+        let res = send_multipart(app.clone(), "PUT", "/api/customization/logo-light", "override", "image/png", PNG).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app.oneshot(req("GET", "/customization/logo-light")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["content-type"], "image/png");
+        assert_eq!(
+            res.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            PNG
+        );
     }
 
     #[tokio::test]
@@ -572,9 +894,9 @@ mod tests {
         assert_eq!(body_string(res).await, "/* custom styles */");
 
         // Delete the variant; deleting again is a 404.
-        let res = app.clone().oneshot(req("DELETE", "/api/customization/themes/light/corporate.css")).await.unwrap();
+        let res = app.clone().oneshot(req_auth("DELETE", "/api/customization/themes/light/corporate.css")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
-        let res = app.oneshot(req("DELETE", "/api/customization/themes/light/corporate.css")).await.unwrap();
+        let res = app.oneshot(req_auth("DELETE", "/api/customization/themes/light/corporate.css")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
@@ -606,7 +928,7 @@ mod tests {
         let (app, _dir) = app();
         let _ = send_multipart(app.clone(), "POST", "/api/customization/themes/light", "a.css", "text/css", b":root{}").await;
         let _ = put_json(app.clone(), "/api/customization/theme/light", r#"{"name":"a.css"}"#).await;
-        let res = app.clone().oneshot(req("DELETE", "/api/customization/themes/light/a.css")).await.unwrap();
+        let res = app.clone().oneshot(req_auth("DELETE", "/api/customization/themes/light/a.css")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         let res = app.oneshot(req("GET", "/api/customization")).await.unwrap();
         let json: serde_json::Value =
@@ -631,7 +953,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_slot_is_404() {
         let (app, _dir) = app();
-        let (_headers, body) = multipart_body("image/png", b"x");
+        let (_headers, body) = multipart_body("image/png", PNG);
         let res = app
             .clone()
             .oneshot(
@@ -639,6 +961,7 @@ mod tests {
                     .method("PUT")
                     .uri("/api/customization/nope")
                     .header("content-type", "multipart/form-data; boundary=customizationboundary")
+                    .header("cookie", session_cookie(&live_write_token()))
                     .body(body)
                     .unwrap(),
             )
@@ -654,6 +977,7 @@ mod tests {
                     .method("PUT")
                     .uri("/api/customization/theme-light")
                     .header("content-type", "multipart/form-data; boundary=customizationboundary")
+                    .header("cookie", session_cookie(&live_write_token()))
                     .body(body)
                     .unwrap(),
             )
@@ -671,6 +995,28 @@ mod tests {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// A request body beyond `max_size_bytes + 64 KiB` is rejected by the
+    /// router's `DefaultBodyLimit` layer with 413 (before the payload is
+    /// streamed through the handler).
+    #[tokio::test]
+    async fn oversized_request_body_is_413() {
+        let (app, _dir) = app();
+        // Test store limit is 1024 bytes → body limit is 66_560 bytes.
+        let payload = vec![b'x'; 70 * 1024];
+        let res = send_multipart(
+            app,
+            "PUT",
+            "/api/customization/logo-dark",
+            "override",
+            "image/png",
+            &payload,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = body_string(res).await;
+        assert!(body.contains("too large"), "body: {body}");
+    }
+
     #[tokio::test]
     async fn variant_folders_are_separate_namespaces() {
         let (app, _dir) = app();
@@ -682,7 +1028,7 @@ mod tests {
         assert_eq!(json["theme"]["light"]["available"], serde_json::json!(["a.css"]));
         assert_eq!(json["theme"]["dark"]["available"], serde_json::json!(["a.css"]));
         // Deleting the light copy leaves the dark copy intact.
-        let res = app.clone().oneshot(req("DELETE", "/api/customization/themes/light/a.css")).await.unwrap();
+        let res = app.clone().oneshot(req_auth("DELETE", "/api/customization/themes/light/a.css")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         let res = app.oneshot(req("GET", "/api/customization")).await.unwrap();
         let json: serde_json::Value =
@@ -696,7 +1042,7 @@ mod tests {
         let (app, _dir) = app();
         let res = send_multipart(app.clone(), "POST", "/api/customization/themes/mode", "a.css", "text/css", b":root{}").await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
-        let res = app.oneshot(req("DELETE", "/api/customization/themes/mode/a.css")).await.unwrap();
+        let res = app.oneshot(req_auth("DELETE", "/api/customization/themes/mode/a.css")).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
@@ -734,5 +1080,196 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()["content-type"], "text/css");
         assert_eq!(body_string(res).await, "/* custom styles */");
+    }
+
+    // -----------------------------------------------------------------------
+    // KA-01: every mutating management handler requires a session with a
+    // live write window.
+    // -----------------------------------------------------------------------
+
+    async fn json_body(res: axum::http::Response<axum::body::Body>) -> serde_json::Value {
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+            .expect("json body")
+    }
+
+    /// Send all five mutating requests with `cookie` (`None` = no cookie
+    /// header at all) and return their responses.
+    async fn all_management_calls(
+        cookie: Option<&str>,
+    ) -> Vec<(&'static str, axum::http::Response<axum::body::Body>)> {
+        let (app, _dir) = app();
+        let mut out = Vec::new();
+        out.push((
+            "PUT /api/customization/logo-light",
+            send_multipart_cookie(
+                app.clone(),
+                "PUT",
+                "/api/customization/logo-light",
+                "override",
+                "image/png",
+                PNG,
+                cookie,
+            )
+            .await,
+        ));
+        let mut builder = axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/api/customization/logo-light");
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        out.push((
+            "DELETE /api/customization/logo-light",
+            app.clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        ));
+        out.push((
+            "POST /api/customization/themes/light",
+            send_multipart_cookie(
+                app.clone(),
+                "POST",
+                "/api/customization/themes/light",
+                "a.css",
+                "text/css",
+                b":root{}",
+                cookie,
+            )
+            .await,
+        ));
+        let mut builder = axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/api/customization/themes/light/a.css");
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", cookie);
+        }
+        out.push((
+            "DELETE /api/customization/themes/light/a.css",
+            app.clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        ));
+        out.push((
+            "PUT /api/customization/theme/light",
+            put_json_cookie(app.clone(), "/api/customization/theme/light", r#"{"name":null}"#, cookie)
+                .await,
+        ));
+        out
+    }
+
+    #[tokio::test]
+    async fn management_routes_require_a_session() {
+        let responses = all_management_calls(None).await;
+        for (label, res) in responses {
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{label}");
+            // The 401 clears the stale cookie so the SPA's 401 handling
+            // can navigate to the login page.
+            let set_cookie = res
+                .headers()
+                .get("set-cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                set_cookie.starts_with(&format!("{SESSION_COOKIE_NAME}=;")),
+                "{label}: set-cookie {set_cookie:?}"
+            );
+            let body = json_body(res).await;
+            assert_eq!(body["error"]["code"], "session_expired", "{label}");
+            assert!(body["error"]["message"].is_string(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn management_routes_reject_expired_and_malformed_tokens() {
+        for token in [expired_token(), "not-a-jws".to_string(), "a.b".to_string()] {
+            let cookie = session_cookie(&token);
+            for (label, res) in all_management_calls(Some(&cookie)).await {
+                assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{label} with token {token}");
+                let body = json_body(res).await;
+                assert_eq!(body["error"]["code"], "session_expired", "{label}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn management_routes_require_a_live_write_window() {
+        for token in [read_only_token(), stale_window_token()] {
+            let cookie = session_cookie(&token);
+            for (label, res) in all_management_calls(Some(&cookie)).await {
+                assert_eq!(
+                    res.status(),
+                    StatusCode::FORBIDDEN,
+                    "{label} with token {token}"
+                );
+                let body = json_body(res).await;
+                assert_eq!(body["error"]["code"], "reauth_required", "{label}");
+                assert!(
+                    body["error"]["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("elevated privileges"),
+                    "{label}: {body}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthorized_writes_do_not_touch_the_store() {
+        let (app, _dir) = app();
+        // No cookie: the upload must not reach the store.
+        let res = send_multipart_cookie(
+            app.clone(),
+            "PUT",
+            "/api/customization/logo-light",
+            "override",
+            "image/png",
+            PNG,
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = send_multipart_cookie(
+            app.clone(),
+            "POST",
+            "/api/customization/themes/light",
+            "a.css",
+            "text/css",
+            b":root{}",
+            Some(&session_cookie(&read_only_token())),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        // Nothing was written.
+        let res = app.clone().oneshot(req("GET", "/api/customization")).await.unwrap();
+        let json = json_body(res).await;
+        assert_eq!(json["slots"]["logo-light"]["present"], false);
+        assert_eq!(json["theme"]["light"]["available"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn live_write_window_allows_every_mutating_route() {
+        for (label, res) in all_management_calls(Some(&session_cookie(&live_write_token()))).await {
+            assert!(
+                res.status() == StatusCode::OK || res.status() == StatusCode::NO_CONTENT,
+                "{label}: {}",
+                res.status()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn serving_routes_stay_public() {
+        let (app, _dir) = app();
+        // The manifest and asset serving need no session.
+        let res = app.clone().oneshot(req("GET", "/api/customization")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app.clone().oneshot(req("GET", "/customization/theme-light.css")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app.oneshot(req("GET", "/customization/logo-light")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 }

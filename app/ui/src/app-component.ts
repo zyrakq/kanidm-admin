@@ -161,9 +161,17 @@ export class AppComponent extends LitElement {
       path: '/design',
       render: () => html`<customization-page></customization-page>`,
       enter: async () => {
-        // Public standalone page (no auth guard). When the backend
-        // flag is off the management API is unmounted too, so the
-        // page would be a dead end — redirect home instead.
+        // Authenticated users only: every customization route requires
+        // a session (mutations additionally use write step-up). Check
+        // the session before the backend flag so public visitors are
+        // bounced to the welcome page. When the backend flag is off
+        // the management API is unmounted too, so the page would be a
+        // dead end — redirect home instead.
+        await authService.init();
+        if (!authService.isAuthenticated()) {
+          navigate('/', { replace: true });
+          return false;
+        }
         const status = await kanidmStatusService.fetchStatus();
         if (!status.customizationPage) {
           navigate('/', { replace: true });

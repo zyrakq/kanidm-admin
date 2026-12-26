@@ -58,10 +58,12 @@ export class SystemPage extends LitElement {
   private async load(): Promise<void> {
     this.loading = true;
     try {
-      const [badlist, deniedNames] = await Promise.all([
-        systemService.badlistGet(),
-        systemService.deniedNamesGet(),
-      ]);
+      const [badlist, deniedNames] = await authService.withStepUp(() =>
+        Promise.all([
+          systemService.badlistGet(),
+          systemService.deniedNamesGet(),
+        ])
+      );
       this.badlist = badlist;
       this.deniedNames = deniedNames;
     } catch (error) {

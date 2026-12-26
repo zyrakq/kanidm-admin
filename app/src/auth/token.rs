@@ -3,9 +3,18 @@
 // Local decoding of the Kanidm session token. The token is an ES256 JWS
 // in compact serialization; the payload segment (segment 2) is the
 // base64url-encoded UserAuthToken. No signature verification is done
-// locally: the token was verified by Kanidm at issue time and every
-// proxied call re-verifies it server-side — tampering only ever yields
-// a 401 downstream.
+// locally (KA-12): the token was verified by Kanidm at issue time and
+// every proxied call re-verifies it server-side — tampering only ever
+// yields a 401 downstream.
+//
+// Trust model for the unverified payload:
+// - `/api/auth/session` and `/api/auth/profile` confirm the token with
+//   Kanidm (`whoami`) before reporting the session live, so a forged
+//   payload cannot make the console show it as valid.
+// - The proxy/bulk write-window prechecks are advisory only: they decide
+//   whether to ask for step-up, while Kanidm re-verifies the token and
+//   its privileges on every forwarded call. Never use a locally decoded
+//   field as an authorization decision on its own.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -33,6 +42,13 @@ impl std::fmt::Display for TokenError {
 impl std::error::Error for TokenError {}
 
 /// Decode the JWS payload segment into a `UserAuthToken`.
+///
+/// The signature is **not** verified here: the payload is decoded from
+/// the caller's own cookie and is only a local view. Every field is
+/// advisory: `/api/auth/session` and `/api/auth/profile` confirm the
+/// session with Kanidm (`whoami`) before reporting it, and the
+/// proxy/bulk prechecks are advisory because Kanidm re-verifies every
+/// forwarded call. See the module comment for the full invariant.
 pub fn decode_user_auth_token(jws: &str) -> Result<UserAuthToken, TokenError> {
     let parts: Vec<&str> = jws.split('.').collect();
     if parts.len() != 3 {

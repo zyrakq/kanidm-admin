@@ -15,17 +15,20 @@ name: pipelight
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   docker-build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Install-from-git takes minutes; cache ~/.cargo (binary + registry)
       # keyed on the pinned pipelight version so repeat runs are fast.
       - name: Cache cargo (pipelight install)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cargo
           key: pipelight-v0.10.0
@@ -46,13 +49,13 @@ jobs:
 
       # Attached runs: each blocks until its pipeline finishes and fails
       # the job if the docker build fails. One pipeline per shipped image
-      # variant (default / customization / minimal) — the CI check covers
-      # all three, mirroring what the release workflow publishes.
-      - name: Run docker-build pipeline (default features)
+      # variant (default / customization alias / minimal) — the CI check
+      # covers all three, mirroring what the release workflow publishes.
+      - name: Run docker-build pipeline (default/latest feature set)
         run: pipelight run docker-build --attach=true
         timeout-minutes: 60
 
-      - name: Run docker-build-customization pipeline
+      - name: Run docker-build-customization pipeline (alias)
         run: pipelight run docker-build-customization --attach=true
         timeout-minutes: 60
 

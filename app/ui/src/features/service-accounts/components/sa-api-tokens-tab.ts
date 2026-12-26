@@ -40,7 +40,9 @@ export class SaApiTokensTab extends LitElement {
     if (!this.id) return;
     this.loading = true;
     try {
-      this.tokens = await serviceAccountService.listApiTokens(this.id);
+      this.tokens = await authService.withStepUp(() =>
+        serviceAccountService.listApiTokens(this.id)
+      );
     } catch {
       notificationService.error(msg('Failed to load API tokens.'));
     } finally {

@@ -22,10 +22,27 @@ mounted socket:
 docker compose -f docker-compose.yml -f docker-compose.testcontainers.yml up -d --build
 ```
 
-The image `docker compose` builds carries the **default** cargo feature
-set (customization + testcontainer), so the override above works out of
-the box. The slimmer published variants are described in
+The image `docker compose` builds carries the Dockerfile's **default**
+cargo feature set (customization + testcontainer) because compose passes no
+build args, so the override above works out of the box. This is a local dev
+build only: the published images (release workflow and pipelight pipelines)
+pass `--no-default-features --features customization` and therefore do
+**not** include the `testcontainer` feature — see
 [Image build check](#image-build-check-pipelight) below.
+
+The runtime stage runs as an unprivileged user (uid/gid `10001`). The
+compose testcontainers override needs to reach the mounted Docker socket
+(usually `root:docker` mode `0660`), so it sets `user: "0:0"` on the app
+service — a dev-only override that runs this one container as root solely
+so uid 0 can open the socket. The production image stays non-root; plain
+`docker compose up -d` does not touch the socket and runs as uid/gid
+`10001` as-is.
+
+If you run the dev override manually instead of through compose, give the
+container either the same root user or the host's Docker group:
+`docker run --user 0:0 ...` or
+`docker run --group-add "$(stat -c %g /var/run/docker.sock)" ...`, or
+grant uid `10001` access to the socket.
 
 Inside the container the app talks to the dev chain over Docker DNS names
 (`https://kanidm:8443`, `smtps://mailpit:1025`) on the shared
@@ -38,8 +55,10 @@ variant (`docker compose up`) and the host-mode `cargo run` flow are
 unchanged.
 
 > **Note:** mounting `/var/run/docker.sock` gives the container
-> root-equivalent access to the host Docker daemon. Only do this for
-> a trusted local dev image.
+> root-equivalent access to the host Docker daemon. Only do this for a
+> trusted local dev image. The runtime image itself drops root and runs as
+> uid/gid `10001`; the dev-only testcontainers override is the one place
+> that runs as root (`user: "0:0"`) so the socket is accessible.
 
 ## Dev testcontainers
 
@@ -51,7 +70,9 @@ instead of using `[kanidm]`. The per-container `enabled` keys select
 *which* containers of the chain run:
 
 - **Kanidm** — ephemeral `kanidm/server` container, provisioned with the
-  built-in admin credentials (recovered and logged at startup). Its HTTPS
+  built-in admin credentials (recovered at startup and logged at `debug`
+  level — run with `RUST_LOG=debug` to print them; they are not written at
+  the default `info` filter). Its HTTPS
   port is bound to `127.0.0.1` on the fixed
   `testcontainer.kanidm.host_port` (default `4001`) in **both** networking
   modes, so a host browser can open the dev Kanidm UI directly. In host
@@ -116,18 +137,21 @@ root) — one per shipped image variant, mirroring the release workflow's
 tags:
 
 ```bash
-pipelight run docker-build               # kanidm-admin:local            (default: customization + testcontainer)
-pipelight run docker-build-customization # kanidm-admin:local-customization (customization only)
-pipelight run docker-build-minimal       # kanidm-admin:local-minimal    (no features)
+pipelight run docker-build               # kanidm-admin:local            (default/latest: --no-default-features --features customization)
+pipelight run docker-build-customization # kanidm-admin:local-customization (alias: same flags as docker-build)
+pipelight run docker-build-minimal       # kanidm-admin:local-minimal    (--no-default-features)
 ```
 
 The variant is selected through the `CARGO_BUILD_FLAGS` build arg in the
-Dockerfile: `""` (default), `--no-default-features --features
-customization`, or `--no-default-features`. The default build keeps
-`docker compose up -d` and its testcontainers override working; the
-customization variant ships the theme variant API without the
-container-driver crates; the minimal variant compiles every optional
-subsystem out.
+Dockerfile. The pipelight pipelines (like the release workflow) pass the
+flags explicitly: the `docker-build` pipeline builds with `--no-default-features
+--features customization`, the `docker-build-customization` pipeline is an
+alias with the same feature set, and `docker-build-minimal` uses
+`--no-default-features`. None of the pipelines build the Dockerfile's
+no-arg default feature set (customization + testcontainer), so the published
+`latest` image no longer ships the dev-only container-driver crates.
+`docker compose up -d` passes no build args and therefore still builds the
+default feature set, which is what its testcontainers override needs.
 
 Validate the pipeline definition without building:
 
@@ -155,10 +179,12 @@ git tag v0.1.0 && git push origin v0.1.0
 ```
 
 The workflow builds **three image variants** — `vX.Y.Z` / `latest`
-(default: customization + testcontainer), `vX.Y.Z-customization` /
-`latest-customization` (customization only) and `vX.Y.Z-minimal` /
-`latest-minimal` (no features) — and creates a GitHub Release whose notes
-explain the exact feature set of each tag. The version tags always carry
+(customization feature set: `--no-default-features --features
+customization`), `vX.Y.Z-customization` / `latest-customization` (alias
+with the same feature set) and `vX.Y.Z-minimal` / `latest-minimal`
+(`--no-default-features`) — and creates a GitHub Release whose notes
+explain the exact feature set of each tag. Published images run as an
+unprivileged user (uid/gid `10001`). The version tags always carry
 the `v` prefix, matching the git tag. On a manual *Run workflow* dispatch
 a `latest` checkbox (checked by default) controls whether the rolling
 `latest*` tags are refreshed; pushing a version tag always refreshes

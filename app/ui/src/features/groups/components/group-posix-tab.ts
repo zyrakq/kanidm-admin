@@ -41,7 +41,9 @@ export class GroupPosixTab extends LitElement {
   private async loadToken(): Promise<void> {
     this.tokenLoading = true;
     try {
-      this.token = await groupService.unixToken(this.id);
+      this.token = await authService.withStepUp(() =>
+        groupService.unixToken(this.id)
+      );
       this.gidnumber = String(this.token.gidnumber);
     } catch {
       this.token = null;

@@ -16,7 +16,7 @@ use testcontainers::core::wait::ExitWaitStrategy;
 use testcontainers::core::{CmdWaitFor, ExecCommand, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ContainerRequest, CopyTargetOptions, GenericImage, ImageExt};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::log_file::{file_consumer, LogSubfolder};
 use super::styles::{OVERRIDE_CSS, OVERRIDE_CSS_MARKER, OVERRIDE_CSS_PATH};
@@ -380,11 +380,13 @@ pub(crate) fn parse_recover_account_password(stdout: &[u8]) -> Option<String> {
     None
 }
 
-/// Log the dev connection details, credentials included. Dev-only
-/// by construction: this module runs exclusively in container
-/// mode.
+/// Log the dev connection details, credentials included, at debug
+/// level. Dev-only by construction: this module runs exclusively in
+/// container mode and behind the `testcontainer` feature. Kept off the
+/// default info/warn output so generated admin passwords are not
+/// printed during normal startup (KA-20).
 pub(crate) fn log_dev_credentials(url: &str, credentials: &DevCredentials) {
-    warn!(
+    debug!(
         url = %url,
         admin = ADMIN_USERNAME,
         admin_password = ?credentials.admin_password,

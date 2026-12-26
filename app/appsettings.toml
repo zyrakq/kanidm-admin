@@ -34,9 +34,11 @@ dir = ""
 max_size_bytes = 524288
 # Standalone customization page (/design): mounts the management API
 # (/api/customization*) and shows the footer "Design" link. Asset
-# serving is always on. Default: true.
+# serving is always on. Default: false (the management API is an
+# authenticated write surface; enable to expose the design page). The
+# development/docker overlays set it to true; production keeps it off.
 # Env override: APP_CUSTOMIZATION__PAGE__ENABLED
-# page.enabled = false
+page.enabled = false
 
 [customization.theme]
 # Deployment-default theme variant file names (file name only, no

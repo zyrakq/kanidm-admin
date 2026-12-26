@@ -80,6 +80,7 @@ fn expired_profile_response() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::cookie::SESSION_COOKIE_NAME;
     use crate::auth::ops::test_support::{MockAuthOps, MockWhoami};
     use crate::auth::token::test_support::fixture_token;
     use crate::proxy::forwarder::test_support::MockForwarder;
@@ -148,7 +149,7 @@ mod tests {
         let response = router_with(mock)
             .oneshot(get_with_cookie(
                 "/api/auth/profile",
-                &format!("kadmin_session={token}"),
+                &format!("{}={token}", SESSION_COOKIE_NAME),
             ))
             .await
             .expect("router call");
@@ -177,7 +178,7 @@ mod tests {
         let response = router_with(mock)
             .oneshot(get_with_cookie(
                 "/api/auth/profile",
-                &format!("kadmin_session={token}"),
+                &format!("{}={token}", SESSION_COOKIE_NAME),
             ))
             .await
             .expect("router call");
@@ -208,7 +209,7 @@ mod tests {
         let response = router_with(mock)
             .oneshot(get_with_cookie(
                 "/api/auth/profile",
-                &format!("kadmin_session={token}"),
+                &format!("{}={token}", SESSION_COOKIE_NAME),
             ))
             .await
             .expect("router call");
@@ -231,7 +232,7 @@ mod tests {
         let response = router_with(mock)
             .oneshot(get_with_cookie(
                 "/api/auth/profile",
-                &format!("kadmin_session={token}"),
+                &format!("{}={token}", SESSION_COOKIE_NAME),
             ))
             .await
             .expect("router call");
@@ -253,7 +254,7 @@ mod tests {
         let response = router_with(mock)
             .oneshot(get_with_cookie(
                 "/api/auth/profile",
-                &format!("kadmin_session={token}"),
+                &format!("{}={token}", SESSION_COOKIE_NAME),
             ))
             .await
             .expect("router call");

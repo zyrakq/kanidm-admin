@@ -62,7 +62,9 @@ export class SaCredentialsTab extends LitElement {
     }
     this.loading = true;
     try {
-      const status = await serviceAccountService.credentialStatus(this.id);
+      const status = await authService.withStepUp(() =>
+        serviceAccountService.credentialStatus(this.id)
+      );
       this.creds = status.creds ?? [];
     } catch {
       notificationService.error(msg('Failed to load credential status.'));

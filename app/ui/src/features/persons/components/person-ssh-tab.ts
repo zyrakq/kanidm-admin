@@ -60,7 +60,9 @@ export class PersonSshTab extends LitElement {
     this.loading = true;
     this.loadError = null;
     try {
-      const raw = await personService.sshKeys(this.id);
+      const raw = await authService.withStepUp(() =>
+        personService.sshKeys(this.id)
+      );
       this.keys = raw.map(parseSshKeyItem);
     } catch {
       this.loadError = msg('Failed to load SSH keys.');

@@ -22,7 +22,8 @@ export interface KanidmStatus {
   clientVersion: string | null;
   /** Advertised compatibility range, e.g. "1.10 – 1.12" (backend-computed). */
   supportedRange: string | null;
-  /** Effective Kanidm base URL (resolved backend-side, container mode aware). */
+  /** Effective Kanidm base URL (resolved backend-side, container mode aware).
+   *  Only present for authenticated sessions; null for anonymous callers. */
   kanidmUrl: string | null;
   /** Standalone customization page enabled ([customization] page.enabled). */
   customizationPage: boolean;
@@ -33,7 +34,8 @@ interface StatusResponse {
   serverVersion: string | null;
   clientVersion: string;
   supportedRange?: string | null;
-  kanidmUrl: string;
+  /** Only returned to authenticated callers; omitted when anonymous. */
+  kanidmUrl?: string | null;
   customizationPage?: boolean;
 }
 

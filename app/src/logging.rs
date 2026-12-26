@@ -5,5 +5,7 @@ pub fn init() {
         "RUST_LOG",
         std::env::var("RUST_LOG").unwrap_or_else(|_| DEFAULT_FILTER.to_string()),
     );
-    pretty_env_logger::init();
+    // env_logger 0.11 directly (pretty_env_logger pinned env_logger 0.10,
+    // which pulled the now-unmaintained humantime crate into the lockfile).
+    env_logger::init();
 }

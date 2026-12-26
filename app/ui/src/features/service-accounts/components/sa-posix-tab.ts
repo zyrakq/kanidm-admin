@@ -41,7 +41,9 @@ export class SaPosixTab extends LitElement {
     if (!this.id) return;
     this.posixState = 'loading';
     try {
-      this.token = await serviceAccountService.posixShow(this.id);
+      this.token = await authService.withStepUp(() =>
+        serviceAccountService.posixShow(this.id)
+      );
       this.gidnumber =
         this.token.gidnumber !== undefined ? String(this.token.gidnumber) : '';
       this.shell = this.token.shell ?? '';

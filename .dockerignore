@@ -8,6 +8,10 @@ app/ui/node_modules/
 .clinerules/
 thoughts/
 
+# Repository metadata: not needed in the build context (KA-25)
+.git
+.gitignore
+
 # Local config overrides
 app/appsettings.local.toml
 .env

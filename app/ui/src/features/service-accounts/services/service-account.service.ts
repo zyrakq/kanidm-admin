@@ -1,7 +1,10 @@
 // Service account service — every call goes through the backend proxy
 // (/api/kanidm/*). Endpoints mirror the vendored kanidm client
-// (libs/client/src/service_account.rs + lib.rs); writes are wrapped in
-// withStepUp by the calling components (D8).
+// (libs/client/src/service_account.rs + lib.rs). Writes — and GET routes
+// under `_` path segments (_credential/_status, _credential/_generate,
+// _api_token, _attr, _unix/_token, _user_auth_token) — need a live write
+// window, so the calling components wrap them in authService.withStepUp
+// (D8).
 
 import { ApiError, apiFetch } from '@/shared/services/http-client';
 import { entryBody, type KanidmEntry } from '@/shared/types/kanidm';

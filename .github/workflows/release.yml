@@ -9,6 +9,11 @@
 #    `latest` / `latest-customization` / `latest-minimal` tags are
 #    refreshed too; tag pushes always refresh them.
 #
+# Variants: the default/latest tag and its -customization alias are built
+# with `--no-default-features --features customization` (no dev-only
+# testcontainer feature in published images); -minimal is built with
+# `--no-default-features`.
+#
 # amd64 only for the first release (multi-arch deferred).
 name: release
 
@@ -36,21 +41,40 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Uniform version resolution for both triggers: dispatch input, or the
       # pushed tag with its `v` prefix stripped (vX.Y.Z -> X.Y.Z). The rolling
       # `latest*` tags are refreshed on every tag push; on manual dispatch the
       # `latest` checkbox decides (empty output = tag skipped).
+      #
+      # Inputs are passed through env, never interpolated into the shell
+      # script: workflow_dispatch input is untrusted text and this job holds
+      # a write token. The version input is validated as bare X.Y.Z before it
+      # can reach GITHUB_OUTPUT or any tag.
       - name: Resolve version
         id: ver
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          LATEST_INPUT: ${{ inputs.latest }}
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          version="$VERSION_INPUT"
+          if [ -n "$version" ]; then
+            case "$version" in
+              *[!0-9.]* | '' | *..* | .* | *.)
+                echo "::error::version input must be X.Y.Z (digits and dots only), got: $version"
+                exit 1
+                ;;
+            esac
+            if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::version input must match ^[0-9]+\.[0-9]+\.[0-9]+$, got: $version"
+              exit 1
+            fi
           else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            version="${GITHUB_REF_NAME#v}"
           fi
-          if [ "${{ inputs.latest }}" = "false" ]; then
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$LATEST_INPUT" = "false" ]; then
             echo "latest_default=" >> "$GITHUB_OUTPUT"
             echo "latest_customization=" >> "$GITHUB_OUTPUT"
             echo "latest_minimal=" >> "$GITHUB_OUTPUT"
@@ -61,9 +85,9 @@ jobs:
           fi
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Log in to ghcr.io
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -73,17 +97,26 @@ jobs:
       # is created for a broken image. Each variant is a separate build:
       # different CARGO_BUILD_FLAGS mean a different compiled dependency
       # set, so the three images cannot share one build.
-      - name: Build and push image (default features)
-        uses: docker/build-push-action@v6
+      - name: Build and push image (default/latest — customization feature set)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           push: true
+          # Published default images no longer ship the dev-only
+          # `testcontainer` feature (and its container-driver crates, incl.
+          # the unmaintained astral-tokio-tar): build with the customization
+          # feature set instead of the Dockerfile's no-arg default.
+          build-args: |
+            CARGO_BUILD_FLAGS=--no-default-features --features customization
           tags: |
             ghcr.io/zyrakq/kanidm-admin:v${{ steps.ver.outputs.version }}
             ${{ steps.ver.outputs.latest_default }}
 
-      - name: Build and push image (customization only)
-        uses: docker/build-push-action@v6
+      # Alias tag: built with the same flags as the default/latest image
+      # above. Kept so existing `-customization` consumers keep pulling an
+      # identical image.
+      - name: Build and push image (-customization alias)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           push: true
@@ -94,7 +127,7 @@ jobs:
             ${{ steps.ver.outputs.latest_customization }}
 
       - name: Build and push image (minimal)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           push: true
@@ -105,7 +138,7 @@ jobs:
             ${{ steps.ver.outputs.latest_minimal }}
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
           generate_release_notes: true
@@ -118,26 +151,30 @@ jobs:
             configuration, differing only in the compiled cargo feature set
             (selected via the `CARGO_BUILD_FLAGS` build arg in the Dockerfile).
             Pick the variant that matches your deployment; all of them are
-            amd64 and configured identically.
+            amd64, configured identically, and run as an unprivileged user
+            (uid/gid 10001). The image no longer runs as root.
 
-            ### `vX.Y.Z` / `latest` — full build
-
-            Compiled with the default features: `customization` **and**
-            `testcontainer`. Same feature set as `docker compose up -d` and
-            the host `cargo run` dev flow. The bundled dev container chain
-            (ephemeral Kanidm, mail sender, Mailpit) can be driven from
-            inside the container through a mounted Docker socket — useful
-            for trying the app with a throwaway Kanidm. For plain
-            production use behind an existing Kanidm this variant carries
-            the dev-only container-driver crates for nothing.
-
-            ### `vX.Y.Z-customization` / `latest-customization` — recommended for production
+            ### `vX.Y.Z` / `latest` — customization feature set
 
             Compiled with `--no-default-features --features customization`:
-            the theme variant storage/upload API stays in, while the
-            container-driver crates (`testcontainers`, `rcgen`) are
-            compiled out — smaller binary, smaller dependency graph, and
-            the image never needs a Docker socket.
+            the theme variant storage/upload API is included, while the
+            dev-only container-driver crates (`testcontainers`, `rcgen`) are
+            compiled out — smaller binary, smaller dependency graph, and the
+            image never needs a Docker socket. This is the variant to run in
+            production behind an existing Kanidm.
+
+            Note: the local `docker compose up -d` dev flow builds the
+            Dockerfile's no-arg default features (`customization` +
+            `testcontainer`) because compose passes no build args, so it is
+            **not** the same feature set as this published image. Use the
+            compose dev flow (with `docker-compose.testcontainers.yml`) when
+            you want the bundled dev container chain.
+
+            ### `vX.Y.Z-customization` / `latest-customization` — alias
+
+            Alias tag with the same feature set as `vX.Y.Z` / `latest` (built
+            with `--no-default-features --features customization`), kept for
+            compatibility with earlier releases.
 
             ### `vX.Y.Z-minimal` / `latest-minimal` — bare console
 

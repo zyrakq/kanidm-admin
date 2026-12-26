@@ -6,6 +6,7 @@ import { customElement, state } from 'lit/decorators.js';
 import { msg } from '@lit/localize';
 import { localized } from '@/features/localization';
 import { authService } from '@/features/auth';
+import { notificationService } from '@/features/notifications';
 import '@/shared/components/admin-layout';
 import '@/shared/components/ui-card';
 import '@/shared/components/ui-button';
@@ -20,9 +21,14 @@ export class NoAccessPage extends LitElement {
     this.signingOut = true;
     try {
       await authService.signOut();
-    } finally {
-      window.location.assign('/');
+    } catch {
+      // Keep the page (and the server session) on failure so the user
+      // can retry; the cookie is still valid in that case.
+      notificationService.error(msg('Sign out failed. Please try again.'));
+      this.signingOut = false;
+      return;
     }
+    window.location.assign('/');
   }
 
   render() {

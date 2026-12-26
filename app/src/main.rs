@@ -7,6 +7,7 @@ mod logging;
 mod preflight;
 mod proxy;
 mod routes;
+mod security;
 mod settings;
 mod status;
 #[cfg(feature = "testcontainer")]
@@ -14,8 +15,30 @@ mod testcontainer;
 
 use settings::loader::Settings;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing::info;
+
+/// True when a configured bind address only accepts loopback connections.
+/// Accepts socket addresses (`127.0.0.1:4000`, `[::1]:4000`) and the
+/// hostname form (`localhost:4000`); anything else — including a failed
+/// parse — is treated as non-loopback so the operator gets the warning.
+fn is_loopback_bind(address: &str) -> bool {
+    if let Ok(addr) = address.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    let host = address
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(address);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -41,6 +64,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(not(feature = "testcontainer"))]
     let kanidm_settings = settings.kanidm.clone();
 
+    // KA-16: fail fast on a malformed or plain-http Kanidm URL before any
+    // HTTP client is built. The password and bearer token are sent to this
+    // origin, so cleartext http would expose them.
+    kanidm_settings
+        .validated_url()
+        .map_err(|message| -> Box<dyn std::error::Error + Send + Sync> { message.into() })?;
+    if !kanidm_settings.verify_ca {
+        tracing::warn!(
+            "[kanidm] verify_ca = false: TLS certificate chain and hostname verification are DISABLED for all Kanidm clients. Use only in development."
+        );
+    }
+
     let state = auth::app_state_from_settings(&kanidm_settings)?;
     let status_probe = status::probe_from_settings(&kanidm_settings)?;
 
@@ -52,15 +87,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         settings.customization.theme.dark.clone(),
     ));
 
-    let status_state = status::StatusAppState {
-        probe: status_probe,
-        // The status API contract keeps the field in every feature
-        // combination; without the subsystem it is simply false.
-        #[cfg(feature = "customization")]
-        customization_page: settings.customization.page.enabled,
-        #[cfg(not(feature = "customization"))]
-        customization_page: false,
-    };
+    #[cfg(feature = "customization")]
+    let customization_page = settings.customization.page.enabled;
+    #[cfg(not(feature = "customization"))]
+    let customization_page = false;
+
+    // The status API contract keeps the field in every feature
+    // combination; without the subsystem it is simply false.
+    let status_state = status::StatusAppState::new(status_probe, customization_page);
 
     let listener = TcpListener::bind(&settings.server.address).await?;
 
@@ -88,6 +122,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let router = routes::mount_fallback(router, &settings.frontend, &manifest_dir);
 
+    // KA-28: bound per-request work (60s timeout, 256 in-flight requests).
+    // KA-05/KA-14: the security middleware must be the outermost layer so
+    // that security headers also land on timeout responses and the CSRF
+    // check runs before any handler. Router::layer applies outermost last.
+    let router = router
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(60),
+        ))
+        .layer(tower::limit::ConcurrencyLimitLayer::new(256))
+        .layer(axum::middleware::from_fn(
+            security::security_middleware,
+        ));
+
     info!("Server running at http://{}", settings.server.address);
     info!("Kanidm at {}", kanidm_settings.url);
     // Unlike the two URLs above, the mailpit URL is logged only
@@ -96,7 +144,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(url) = _testcontainers_handle.mailpit_url() {
         info!("Mailpit at {url}");
     }
-    axum::serve(listener, router).await?;
+
+    // KA-21: the process serves plain HTTP; a non-loopback bind exposes
+    // credentials to the network unless a TLS reverse proxy terminates in
+    // front of it.
+    if !is_loopback_bind(&settings.server.address) {
+        tracing::warn!(
+            "Binding to non-loopback address {} over plain HTTP: browser traffic (including login credentials and session cookies) is not encrypted. Terminate TLS with a reverse proxy in front of this server.",
+            settings.server.address
+        );
+    }
+
+    // into_make_service_with_connect_info gives the auth rate limiter
+    // access to the peer address via ConnectInfo<SocketAddr> (KA-07).
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_bind;
+
+    #[test]
+    fn loopback_bind_addresses_are_detected() {
+        assert!(is_loopback_bind("127.0.0.1:4000"));
+        assert!(is_loopback_bind("[::1]:4000"));
+        assert!(is_loopback_bind("localhost:4000"));
+    }
+
+    #[test]
+    fn non_loopback_bind_addresses_are_detected() {
+        assert!(!is_loopback_bind("0.0.0.0:4000"));
+        assert!(!is_loopback_bind("192.168.1.10:4000"));
+        assert!(!is_loopback_bind("::0:4000"));
+        assert!(!is_loopback_bind("admin.example.com:4000"));
+    }
 }

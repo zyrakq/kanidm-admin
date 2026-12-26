@@ -8,10 +8,12 @@ import { LitElement, css, html, nothing } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { msg } from '@lit/localize';
 import { localized } from '@/features/localization';
+import { authService } from '@/features/auth';
 import { notificationService } from '@/features/notifications';
 import logoLight from '@/assets/logo-light.svg';
 import logoDark from '@/assets/logo-dark.svg';
 import { customizationService } from '../services/customization.service';
+import { customizationErrorText } from '../utils/customization-errors';
 import type { ThemeMode } from '../types/customization.types';
 import './customization-slot-card';
 import '@/shared/components/confirm-dialog';
@@ -38,10 +40,17 @@ export class CustomizationPage extends LitElement {
     if (this.busy) return;
     this.busy = true;
     try {
-      await customizationService.selectTheme(mode, value === '' ? null : value);
+      await authService.withStepUp(() =>
+        customizationService.selectTheme(mode, value === '' ? null : value)
+      );
       notificationService.success(msg('Theme selection saved.'));
-    } catch {
-      notificationService.error(msg('Failed to save the theme selection.'));
+    } catch (error) {
+      notificationService.error(
+        customizationErrorText(
+          error,
+          msg('Failed to save the theme selection.')
+        )
+      );
     } finally {
       this.busy = false;
       this.requestUpdate();
@@ -52,10 +61,14 @@ export class CustomizationPage extends LitElement {
     if (this.uploading) return;
     this.uploading = true;
     try {
-      await customizationService.uploadThemeVariant(mode, file);
+      await authService.withStepUp(() =>
+        customizationService.uploadThemeVariant(mode, file)
+      );
       notificationService.success(msg('Variant uploaded.'));
-    } catch {
-      notificationService.error(msg('Failed to upload the variant.'));
+    } catch (error) {
+      notificationService.error(
+        customizationErrorText(error, msg('Failed to upload the variant.'))
+      );
     } finally {
       this.uploading = false;
       this.requestUpdate();
@@ -67,11 +80,15 @@ export class CustomizationPage extends LitElement {
     if (!target || this.busy) return;
     this.busy = true;
     try {
-      await customizationService.removeThemeVariant(target.mode, target.name);
+      await authService.withStepUp(() =>
+        customizationService.removeThemeVariant(target.mode, target.name)
+      );
       this.deleteTarget = null;
       notificationService.success(msg('Variant deleted.'));
-    } catch {
-      notificationService.error(msg('Failed to delete the variant.'));
+    } catch (error) {
+      notificationService.error(
+        customizationErrorText(error, msg('Failed to delete the variant.'))
+      );
     } finally {
       this.busy = false;
       this.requestUpdate();
@@ -201,7 +218,7 @@ export class CustomizationPage extends LitElement {
         </p>
         <p class="public-note">
           ${msg(
-            'This page is publicly accessible while it is enabled. After you finish customizing, disable it in the configuration ([customization] page.enabled) so visitors cannot alter the design.'
+            'Managing the design requires an authenticated session with write privileges; you may be asked to re-authenticate before each change. After you finish customizing, disable the page in the configuration ([customization] page.enabled).'
           )}
         </p>
         ${this.renderThemeSection()}

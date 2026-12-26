@@ -39,7 +39,9 @@ export class PersonPosixTab extends LitElement {
     if (!this.id) return;
     this.posixState = 'loading';
     try {
-      this.token = await personService.posixShow(this.id);
+      this.token = await authService.withStepUp(() =>
+        personService.posixShow(this.id)
+      );
       this.gidnumber =
         this.token.gidnumber !== undefined ? String(this.token.gidnumber) : '';
       this.shell = this.token.shell ?? '';

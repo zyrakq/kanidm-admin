@@ -3,8 +3,8 @@
 // HTTP handlers for the session proxy endpoints. The raw Kanidm JWS
 // token never appears in a response body: it only travels between the
 // backend and Kanidm, and between the browser and the backend inside
-// the HttpOnly kadmin_session cookie. Passwords transit memory only
-// and are never logged.
+// the HttpOnly __Host-kadmin_session cookie. Passwords transit memory
+// only and are never logged.
 
 use axum::extract::{rejection::JsonRejection, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -17,6 +17,7 @@ use time::OffsetDateTime;
 
 use super::cookie::{build_clear_cookie, build_set_cookie, extract_session_token};
 use super::error::{map_auth_error, ApiError, ApiErrorCode};
+use super::ratelimit::ClientAddr;
 use super::token::{
     decode_user_auth_token, is_active, remaining_session_secs, session_view, write_privilege,
     SessionView,
@@ -129,13 +130,52 @@ pub(crate) fn expired_response() -> Response {
         .into_response()
 }
 
+/// 429 too_many_requests in the standard error envelope plus a
+/// `Retry-After` header carrying the seconds until the next attempt.
+fn rate_limited_response(retry_after_secs: u64) -> Response {
+    let error = ApiError::too_many_requests();
+    (
+        error.code.status(),
+        [(header::RETRY_AFTER, retry_after_secs.to_string())],
+        Json(error.body()),
+    )
+        .into_response()
+}
+
+/// Check the login rate limits (per client IP + per normalized
+/// username). Returns `None` when the attempt is allowed or when no
+/// client address is available (unit tests / non-TCP embeddings run
+/// unlimited, so they are unaffected); `Some(429 response)` when the
+/// limiter rejects the attempt.
+fn check_login_rate_limit(state: &AppState, client: &ClientAddr, username: &str) -> Option<Response> {
+    let client_ip = client.0?.ip();
+    match state.rate_limit.check_login(client_ip, username) {
+        Ok(()) => None,
+        Err(retry_after_secs) => Some(rate_limited_response(retry_after_secs)),
+    }
+}
+
+/// Check the reauth rate limits (per client IP + per token user id).
+/// Same absent-ConnectInfo rule as the login limiter.
+fn check_reauth_rate_limit(state: &AppState, client: &ClientAddr, user_id: &str) -> Option<Response> {
+    let client_ip = client.0?.ip();
+    match state.rate_limit.check_reauth(client_ip, user_id) {
+        Ok(()) => None,
+        Err(retry_after_secs) => Some(rate_limited_response(retry_after_secs)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
 
 /// POST /api/auth/login {username, password}
+///
+/// Rate limited per client IP (20/60 s) and per normalized username
+/// (10/60 s) when connection info is available — see auth::ratelimit.
 pub async fn login(
     State(state): State<AppState>,
+    client: ClientAddr,
     payload: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Response {
     let request = match payload {
@@ -147,6 +187,12 @@ pub async fn login(
     };
     if let Err(error) = validate_credentials(&request.username, &request.password) {
         return error.into_response();
+    }
+
+    // Count every credential-checking attempt (failed and successful)
+    // before the Kanidm call.
+    if let Some(response) = check_login_rate_limit(&state, &client, &request.username) {
+        return response;
     }
 
     let token = match state.auth.auth_password(&request.username, &request.password).await {
@@ -170,8 +216,16 @@ pub async fn login(
         .into_response()
 }
 
-/// GET /api/auth/session — local cookie decode only, no Kanidm roundtrip.
-pub async fn session(headers: HeaderMap) -> Response {
+/// GET /api/auth/session — confirm the cookie's token with Kanidm
+/// (`whoami`), then return the local view of the accepted token.
+///
+/// The local decode is unverified (see auth::token), so Kanidm is asked
+/// whether the session is still live before reporting it as such: a
+/// forged or revoked token yields the same 401 session_expired (plus a
+/// cookie clear) as a locally expired one. When Kanidm is unreachable
+/// the error maps through `map_auth_error` like the profile endpoint
+/// (502 kanidm_unreachable), never a fabricated 200.
+pub async fn session(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(token) = cookie_token(&headers) else {
         return ApiError::session_expired().into_response();
     };
@@ -183,6 +237,16 @@ pub async fn session(headers: HeaderMap) -> Response {
 
     if !is_active(&uat, OffsetDateTime::now_utc()) {
         return expired_response();
+    }
+
+    // Kanidm is the authority on whether the session is still valid.
+    match state.auth.whoami_entry(token).await {
+        // Accepted by Kanidm: report the local view as before.
+        Ok(Some(_)) => {}
+        // Kanidm rejected the token (401): treat the session as expired.
+        Ok(None) => return expired_response(),
+        // Transport / server failure: same mapping as the profile handler.
+        Err(error) => return map_auth_error(error).into_response(),
     }
 
     let view = session_view(&uat);
@@ -207,8 +271,14 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
 }
 
 /// POST /api/auth/reauth {password} — privilege step-up.
+///
+/// Rate limited per client IP (20/60 s) and per token user id (20/60 s)
+/// when connection info is available — see auth::ratelimit. The user-id
+/// key comes from the locally decoded token, so it is advisory; the
+/// per-IP bucket is the primary bound.
 pub async fn reauth(
     State(state): State<AppState>,
+    client: ClientAddr,
     headers: HeaderMap,
     payload: Result<Json<ReauthRequest>, JsonRejection>,
 ) -> Response {
@@ -246,6 +316,13 @@ pub async fn reauth(
         .into_response();
     }
 
+    // Count every password-checking attempt (failed and successful)
+    // before the Kanidm call.
+    let user_id = uat.uuid.to_string();
+    if let Some(response) = check_reauth_rate_limit(&state, &client, &user_id) {
+        return response;
+    }
+
     let new_token = match state.auth.reauth_password(token, &request.password).await {
         Ok(new_token) => new_token,
         Err(error) => return map_auth_error(error).into_response(),
@@ -276,15 +353,36 @@ pub async fn reauth(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::ops::test_support::{MockAuthOps, MockOutcome};
+    use crate::auth::cookie::SESSION_COOKIE_NAME;
+    use crate::auth::ops::test_support::{MockAuthOps, MockOutcome, MockWhoami};
+    use crate::auth::ratelimit::{LOGIN_PER_USERNAME_LIMIT, REAUTH_PER_USER_LIMIT};
     use crate::auth::token::test_support::fixture_token;
     use axum::body::{to_bytes, Body};
+    use axum::extract::ConnectInfo;
     use axum::http::Request;
     use kanidm_proto::internal::UatPurpose;
+    use kanidm_proto::v1::Entry;
     use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
     use time::{Duration, OffsetDateTime};
     use tower::ServiceExt;
+
+    /// whoami outcome for a session Kanidm accepts.
+    fn accepted_whoami() -> Mutex<Option<MockWhoami>> {
+        Mutex::new(Some(MockWhoami::Entry(Entry {
+            attrs: BTreeMap::new(),
+        })))
+    }
+
+    /// Request extension that simulates the connection info axum's
+    /// `into_make_service_with_connect_info` inserts in production.
+    fn with_connect_info(mut request: Request<Body>, addr: &str) -> Request<Body> {
+        let socket_addr: SocketAddr = addr.parse().expect("socket addr");
+        request.extensions_mut().insert(ConnectInfo(socket_addr));
+        request
+    }
 
     fn router_with(mock: MockAuthOps) -> Router {
         routes().with_state(AppState::new(
@@ -345,11 +443,17 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         let cookie = set_cookie(&response).expect("set-cookie header");
-        assert!(cookie.starts_with("kadmin_session="), "cookie: {cookie}");
+        assert!(
+            cookie.starts_with(&format!("{}=", SESSION_COOKIE_NAME)),
+            "cookie: {cookie}"
+        );
+        assert!(cookie.starts_with("__Host-"), "cookie: {cookie}");
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("Secure"));
         assert!(cookie.contains("SameSite=Strict"));
-        assert!(cookie.contains("Path=/api"));
+        assert!(cookie.contains("Path=/"));
+        assert!(!cookie.contains("Path=/api"), "cookie: {cookie}");
+        assert!(!cookie.contains("Domain="), "cookie: {cookie}");
         assert!(cookie.contains("Max-Age="));
 
         let body = json_body(response).await;
@@ -435,10 +539,15 @@ mod tests {
             },
         );
 
-        let response = router_with(MockAuthOps::default())
+        let mock = MockAuthOps {
+            whoami: accepted_whoami(),
+            ..Default::default()
+        };
+
+        let response = router_with(mock)
             .oneshot(get_with_cookie(
                 "/api/auth/session",
-                &format!("other=1; kadmin_session={token}"),
+                &format!("other=1; {}={token}", SESSION_COOKIE_NAME),
             ))
             .await
             .expect("router call");
@@ -472,7 +581,7 @@ mod tests {
         let response = router_with(MockAuthOps::default())
             .oneshot(get_with_cookie(
                 "/api/auth/session",
-                &format!("kadmin_session={token}"),
+                &format!("{}={token}", SESSION_COOKIE_NAME),
             ))
             .await
             .expect("router call");
@@ -480,6 +589,149 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let cookie = set_cookie(&response).expect("set-cookie header");
         assert!(cookie.contains("Max-Age=0"), "cookie: {cookie}");
+    }
+
+    #[tokio::test]
+    async fn session_with_forged_token_rejected_by_kanidm_returns_401() {
+        // Locally the token looks active, but Kanidm does not accept it
+        // (forged signature / revoked session): the session endpoint must
+        // not report it as live.
+        let token = fixture_token(
+            "idm_admin@example.com",
+            Some(OffsetDateTime::now_utc() + Duration::hours(1)),
+            UatPurpose::ReadOnly,
+        );
+        // Default mock whoami = Unauthenticated (Ok(None)).
+        let mock = MockAuthOps::default();
+
+        let response = router_with(mock)
+            .oneshot(get_with_cookie(
+                "/api/auth/session",
+                &format!("{}={token}", SESSION_COOKIE_NAME),
+            ))
+            .await
+            .expect("router call");
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let cookie = set_cookie(&response).expect("set-cookie header");
+        assert!(cookie.contains("Max-Age=0"), "cookie: {cookie}");
+        assert!(cookie.starts_with("__Host-kadmin_session=;"), "cookie: {cookie}");
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["code"], "session_expired");
+    }
+
+    #[tokio::test]
+    async fn session_with_unreachable_kanidm_returns_502() {
+        let token = fixture_token(
+            "idm_admin@example.com",
+            Some(OffsetDateTime::now_utc() + Duration::hours(1)),
+            UatPurpose::ReadOnly,
+        );
+        let mock = MockAuthOps {
+            whoami: Mutex::new(Some(MockWhoami::Unreachable)),
+            ..Default::default()
+        };
+
+        let response = router_with(mock)
+            .oneshot(get_with_cookie(
+                "/api/auth/session",
+                &format!("{}={token}", SESSION_COOKIE_NAME),
+            ))
+            .await
+            .expect("router call");
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["code"], "kanidm_unreachable");
+    }
+
+    #[tokio::test]
+    async fn login_rate_limited_returns_429_envelope_with_retry_after() {
+        let mock = MockAuthOps {
+            login_outcome: Mutex::new(MockOutcome::Denied),
+            ..Default::default()
+        };
+        let app = router_with(mock);
+        let client_addr = "203.0.113.5:41000";
+
+        // Per-username bucket allows LOGIN_PER_USERNAME_LIMIT attempts.
+        for attempt in 0..LOGIN_PER_USERNAME_LIMIT {
+            let request = with_connect_info(
+                post_json(
+                    "/api/auth/login",
+                    r#"{"username":"idm_admin","password":"wrong"}"#,
+                ),
+                client_addr,
+            );
+            let response = app.clone().oneshot(request).await.expect("router call");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt} should reach the auth check"
+            );
+        }
+
+        // Next attempt with case-folded username hits the username bucket.
+        let request = with_connect_info(
+            post_json(
+                "/api/auth/login",
+                r#"{"username":" IDM_ADMIN ","password":"wrong"}"#,
+            ),
+            client_addr,
+        );
+        let response = app.clone().oneshot(request).await.expect("router call");
+
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .expect("retry-after header")
+            .to_str()
+            .expect("ascii retry-after")
+            .parse::<u64>()
+            .expect("numeric retry-after");
+        assert!((1..=60).contains(&retry_after), "retry-after: {retry_after}");
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["code"], "too_many_requests");
+        assert!(body["error"]["message"].is_string());
+
+        // Another client IP with another username is not limited (the
+        // exhausted username bucket is per normalized username).
+        let request = with_connect_info(
+            post_json(
+                "/api/auth/login",
+                r#"{"username":"other_user","password":"wrong"}"#,
+            ),
+            "203.0.113.6:41001",
+        );
+        let response = app.clone().oneshot(request).await.expect("router call");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_without_connect_info_is_not_rate_limited() {
+        // Requests with no ConnectInfo (unit tests / non-TCP embeddings)
+        // bypass the limiter entirely.
+        let mock = MockAuthOps {
+            login_outcome: Mutex::new(MockOutcome::Denied),
+            ..Default::default()
+        };
+        let app = router_with(mock);
+        for attempt in 0..=LOGIN_PER_USERNAME_LIMIT {
+            let response = app
+                .clone()
+                .oneshot(post_json(
+                    "/api/auth/login",
+                    r#"{"username":"idm_admin","password":"wrong"}"#,
+                ))
+                .await
+                .expect("router call");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt} bypasses the limiter"
+            );
+        }
     }
 
     #[tokio::test]
@@ -493,7 +745,7 @@ mod tests {
         let response = router_with(MockAuthOps::default())
             .oneshot(get_with_cookie(
                 "/api/auth/logout",
-                &format!("kadmin_session={token}"),
+                &format!("{}={token}", SESSION_COOKIE_NAME),
             ))
             .await
             .expect("router call");
@@ -513,7 +765,7 @@ mod tests {
         let request = Request::builder()
             .method("POST")
             .uri("/api/auth/logout")
-            .header("cookie", format!("kadmin_session={token}"))
+            .header("cookie", format!("{}={token}", SESSION_COOKIE_NAME))
             .body(Body::empty())
             .expect("build request");
 
@@ -552,7 +804,7 @@ mod tests {
         let request = Request::builder()
             .method("POST")
             .uri("/api/auth/reauth")
-            .header("cookie", format!("kadmin_session={current}"))
+            .header("cookie", format!("{}={current}", SESSION_COOKIE_NAME))
             .header("content-type", "application/json")
             .body(Body::from(r#"{"password":"secret"}"#.to_string()))
             .expect("build request");
@@ -594,7 +846,7 @@ mod tests {
         let response = router_with(MockAuthOps::default())
             .oneshot(get_with_cookie(
                 "/api/auth/reauth",
-                &format!("kadmin_session={token}"),
+                &format!("{}={token}", SESSION_COOKIE_NAME),
             ))
             .await
             .expect("router call");
@@ -614,7 +866,7 @@ mod tests {
         let request = Request::builder()
             .method("POST")
             .uri("/api/auth/reauth")
-            .header("cookie", format!("kadmin_session={token}"))
+            .header("cookie", format!("{}={token}", SESSION_COOKIE_NAME))
             .header("content-type", "application/json")
             .body(Body::from(r#"{"password":"x"}"#.to_string()))
             .expect("build request");
@@ -644,7 +896,7 @@ mod tests {
         let request = Request::builder()
             .method("POST")
             .uri("/api/auth/reauth")
-            .header("cookie", format!("kadmin_session={current}"))
+            .header("cookie", format!("{}={current}", SESSION_COOKIE_NAME))
             .header("content-type", "application/json")
             .body(Body::from(r#"{"password":"wrong"}"#.to_string()))
             .expect("build request");
@@ -657,5 +909,66 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let body = json_body(response).await;
         assert_eq!(body["error"]["code"], "invalid_credentials");
+    }
+
+    #[tokio::test]
+    async fn reauth_rate_limited_returns_429_envelope_with_retry_after() {
+        let now = OffsetDateTime::now_utc();
+        let current = fixture_token(
+            "idm_admin@example.com",
+            Some(now + Duration::hours(1)),
+            UatPurpose::ReadWrite { expiry: None },
+        );
+        let refreshed = fixture_token(
+            "idm_admin@example.com",
+            Some(now + Duration::hours(1)),
+            UatPurpose::ReadWrite {
+                expiry: Some(now + Duration::minutes(10)),
+            },
+        );
+        let mock = MockAuthOps {
+            reauth_token: Mutex::new(Some(refreshed)),
+            ..Default::default()
+        };
+        let app = router_with(mock);
+        let client_addr = "203.0.113.7:42000";
+
+        let reauth_request = || {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/auth/reauth")
+                .header("cookie", format!("{}={current}", SESSION_COOKIE_NAME))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"password":"secret"}"#.to_string()))
+                .expect("build request");
+            with_connect_info(request, client_addr)
+        };
+
+        for attempt in 0..REAUTH_PER_USER_LIMIT {
+            let response = app
+                .clone()
+                .oneshot(reauth_request())
+                .await
+                .expect("router call");
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "attempt {attempt} should reach the auth check"
+            );
+        }
+
+        let response = app.clone().oneshot(reauth_request()).await.expect("router call");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .expect("retry-after header")
+            .to_str()
+            .expect("ascii retry-after")
+            .parse::<u64>()
+            .expect("numeric retry-after");
+        assert!((1..=60).contains(&retry_after), "retry-after: {retry_after}");
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["code"], "too_many_requests");
     }
 }

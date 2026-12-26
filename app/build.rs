@@ -114,7 +114,7 @@ fn build_frontend(manifest_dir: &Path, ui_dir: &Path) {
     if needs_install(ui_dir) {
         println!("cargo::warning=Installing frontend dependencies...");
         let status = Command::new("bun")
-            .arg("install")
+            .args(["install", "--frozen-lockfile"])
             .current_dir(ui_dir)
             .status()
             .unwrap_or_else(|_| panic!(

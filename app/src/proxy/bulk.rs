@@ -14,7 +14,8 @@
 // Kanidm stays the source of truth for whether an entry may be
 // deleted.
 
-use axum::extract::State;
+use axum::body::to_bytes;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -33,6 +34,11 @@ use kanidm_proto::internal::PrivilegesActive;
 /// Upper bound on ids per request. The UI sends at most one page of
 /// selections; a much larger batch is almost certainly a bug or abuse.
 const MAX_BULK_IDS: usize = 100;
+
+/// Body limit for the bulk-delete payload (2 MB, matching axum's default
+/// `Json` extractor limit). Enforced by `to_bytes` after auth passes
+/// (KA-30: the body is not parsed for unauthenticated callers).
+const MAX_BULK_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// The five deletable entry kinds, matching the proxy allowlist.
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -107,9 +113,11 @@ pub fn routes() -> Router<AppState> {
 pub async fn bulk_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<BulkDeleteRequest>,
+    request: Request,
 ) -> Response {
-    // 1. Session cookie -> token (same 401 envelope as the proxy).
+    // 1. Session cookie -> token (same 401 envelope as the proxy). Auth
+    //    runs on headers BEFORE the body is buffered or parsed (KA-30),
+    //    so unauthenticated callers never reach the JSON parser.
     let Some(token) = cookie_token(&headers) else {
         return expired_response();
     };
@@ -131,7 +139,36 @@ pub async fn bulk_delete(
         .into_response();
     }
 
-    // 3. Validate the batch.
+    // 3. Buffer + parse the JSON payload after auth. Malformed JSON gets
+    //    the validation_error envelope; schema mismatches (e.g. unknown
+    //    kind) keep the 422 status axum's Json extractor used to return.
+    let body = match to_bytes(request.into_body(), MAX_BULK_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(ApiError::validation_error("Request body too large or malformed.").body()),
+            )
+                .into_response();
+        }
+    };
+    let payload: BulkDeleteRequest = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(err) => {
+            let status = if err.classify() == serde_json::error::Category::Data {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (
+                status,
+                Json(ApiError::validation_error("Invalid bulk-delete payload.").body()),
+            )
+                .into_response();
+        }
+    };
+
+    // 4. Validate the batch.
     if payload.ids.is_empty() {
         return ApiError::validation_error("ids must not be empty.").into_response();
     }
@@ -142,8 +179,20 @@ pub async fn bulk_delete(
         ))
         .into_response();
     }
+    // Ids become path segments. Reject empty and bare dot ids: `encode_id`
+    // leaves `.` unreserved, so they would normalize to the collection
+    // path upstream (`/v1/person/..` -> `/v1/`) (KA-17).
+    for id in &payload.ids {
+        if id.is_empty() {
+            return ApiError::validation_error("ids must not contain empty values.")
+                .into_response();
+        }
+        if id == "." || id == ".." {
+            return ApiError::validation_error("ids must not be '.' or '..'.").into_response();
+        }
+    }
 
-    // 4. Fan out: one DELETE per id. Related entries (memberships,
+    // 5. Fan out: one DELETE per id. Related entries (memberships,
     //    oauth2 scope maps) are cleaned up by Kanidm's referential
     //    integrity plugin, so failures require no special-casing here.
     let kind = payload.kind;
@@ -224,6 +273,7 @@ pub async fn bulk_delete(
 mod tests {
     use super::super::forwarder::ForwardResponse;
     use super::*;
+    use crate::auth::cookie::SESSION_COOKIE_NAME;
     use crate::auth::ops::test_support::MockAuthOps;
     use crate::auth::token::test_support::fixture_token;
     use crate::proxy::forwarder::test_support::MockForwarder;
@@ -270,7 +320,7 @@ mod tests {
         axum::http::Request::builder()
             .method("POST")
             .uri("/api/bulk-delete")
-            .header("cookie", format!("kadmin_session={token}"))
+            .header("cookie", format!("{SESSION_COOKIE_NAME}={token}"))
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .expect("build request")
@@ -465,5 +515,66 @@ mod tests {
             .expect("router call");
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(forwarder.calls(), 0);
+    }
+
+    fn request_without_cookie(body: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/bulk-delete")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("build request")
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_invalid_json_gets_401_not_parse_error() {
+        // KA-30: auth runs before JSON deserialization, so a caller with
+        // no session cookie and a garbage body gets the session_expired
+        // envelope, never a validation/parse error.
+        let forwarder = Arc::new(MockForwarder::default());
+        let response = router(Arc::clone(&forwarder))
+            .oneshot(request_without_cookie("{not json"))
+            .await
+            .expect("router call");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["code"], "session_expired");
+        assert_eq!(forwarder.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_json_with_valid_session_gets_validation_error() {
+        let forwarder = Arc::new(MockForwarder::default());
+        let response = router(Arc::clone(&forwarder))
+            .oneshot(request(&live_token(), "{not json"))
+            .await
+            .expect("router call");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["code"], "validation_error");
+        assert_eq!(forwarder.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn empty_and_dot_ids_rejected_before_any_upstream_call() {
+        for ids in [
+            vec![""],
+            vec!["."],
+            vec![".."],
+            vec!["good", ".."],
+            vec!["."],
+        ] {
+            let forwarder = Arc::new(MockForwarder::default());
+            let ids_json = serde_json::to_string(&ids).expect("ids");
+            let payload = format!(r#"{{"kind":"person","ids":{ids_json}}}"#);
+            let response = router(Arc::clone(&forwarder))
+                .oneshot(request(&live_token(), &payload))
+                .await
+                .expect("router call");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "ids: {ids:?}");
+            let body = json_body(response).await;
+            assert_eq!(body["error"]["code"], "validation_error", "ids: {ids:?}");
+            assert_eq!(forwarder.calls(), 0, "ids: {ids:?}");
+        }
     }
 }

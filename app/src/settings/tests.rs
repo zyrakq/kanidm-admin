@@ -441,7 +441,10 @@ fn customization_defaults_when_section_absent() {
         std::path::PathBuf::from("/tmp/manifest/customization"),
         "empty dir should resolve to <manifest>/customization"
     );
-    assert!(s.customization.page.enabled, "page should default to enabled");
+    assert!(
+        !s.customization.page.enabled,
+        "page should default to disabled (KA-01 opt-in)"
+    );
 }
 
 #[cfg(feature = "customization")]
@@ -528,12 +531,26 @@ fn env_var_overrides_customization_theme() {
 
 #[cfg(feature = "customization")]
 #[test]
-fn customization_page_defaults_to_enabled() {
+fn customization_page_defaults_to_disabled() {
     let s = settings_from_toml(BASE_TOML, "").unwrap();
     assert!(
-        s.customization.page.enabled,
-        "page.enabled should default to true (behavior-preserving)"
+        !s.customization.page.enabled,
+        "page.enabled should default to false (management API is opt-in)"
     );
+}
+
+#[cfg(feature = "customization")]
+#[test]
+fn customization_page_overlay_can_enable() {
+    let s = settings_from_toml(
+        BASE_TOML,
+        indoc! {r#"
+            [customization.page]
+            enabled = true
+        "#},
+    )
+    .unwrap();
+    assert!(s.customization.page.enabled);
 }
 
 #[cfg(feature = "customization")]

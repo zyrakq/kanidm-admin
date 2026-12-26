@@ -34,7 +34,9 @@ export class PersonRadiusTab extends LitElement {
   private async load(): Promise<void> {
     this.loading = true;
     try {
-      this.secret = await personService.radiusGet(this.id);
+      this.secret = await authService.withStepUp(() =>
+        personService.radiusGet(this.id)
+      );
     } catch (error) {
       this.secret = null;
       notificationService.error(

@@ -1,8 +1,10 @@
 // Message service — every call goes through the backend proxy
 // (/api/kanidm/*). Endpoints mirror the vendored kanidm client
-// (libs/client/src/message.rs); writes are wrapped in withStepUp by the
-// calling components. Quirk: sendTest is a GET, not a POST (vendor
-// idm_message_send_test uses perform_get_request).
+// (libs/client/src/message.rs). Writes and GET routes under `_` path
+// segments (_ready, _message/_send_test) require a live write window, so
+// they are wrapped in withStepUp by the calling components. Quirk:
+// sendTest is a GET, not a POST (vendor idm_message_send_test uses
+// perform_get_request).
 
 import { apiFetch } from '@/shared/services/http-client';
 import type {

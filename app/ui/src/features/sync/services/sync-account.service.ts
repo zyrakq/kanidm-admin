@@ -1,7 +1,8 @@
 // Sync-account service — every call goes through the backend proxy
 // (/api/kanidm/*). Endpoints mirror the vendored kanidm client
-// (libs/client/src/sync_account.rs); writes are wrapped in withStepUp by
-// the calling components.
+// (libs/client/src/sync_account.rs). Writes — and the `_finalise` /
+// `_terminate` GET actions — require a live write window and are wrapped
+// in withStepUp by the calling components.
 //
 // NOTE: the vendored client has NO sync-account delete function — v1
 // ships without delete (deliberate), so this service intentionally has

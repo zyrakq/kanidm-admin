@@ -1,7 +1,8 @@
 // OAuth2 resource-server service — every call goes through the backend
 // proxy (/api/kanidm/*). Endpoints mirror the vendored kanidm client
-// (libs/client/src/oauth.rs); writes are wrapped in withStepUp by the
-// calling components.
+// (libs/client/src/oauth.rs). Writes and GET routes under `_` path
+// segments (e.g. _basic_secret) require a live write window, so they are
+// wrapped in withStepUp by the calling components.
 
 import { ApiError, apiFetch } from '@/shared/services/http-client';
 import { entryBody, type KanidmEntry } from '@/shared/types/kanidm';

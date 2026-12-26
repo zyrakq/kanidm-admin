@@ -11,6 +11,7 @@ pub mod handlers;
 pub mod known_groups;
 pub mod ops;
 pub mod profile;
+pub mod ratelimit;
 pub mod token;
 
 use std::sync::Arc;
@@ -18,16 +19,26 @@ use std::sync::Arc;
 use crate::proxy::forwarder::{Forwarder, ReqwestForwarder};
 use crate::settings::kanidm::KanidmSettings;
 
-/// Shared axum state: auth operations + the proxy forwarder.
+/// Shared axum state: auth operations + the proxy forwarder + the
+/// process-wide login/reauth rate limiter.
 #[derive(Clone)]
 pub struct AppState {
     pub auth: Arc<dyn ops::KanidmAuthOps>,
     pub proxy: Arc<dyn Forwarder>,
+    /// Shared across every request so the login/reauth buckets persist
+    /// for the process lifetime. `AppState::new` builds the default
+    /// limiter; tests that need to inspect it can construct the state
+    /// and read this field.
+    pub(crate) rate_limit: Arc<ratelimit::AuthRateLimiter>,
 }
 
 impl AppState {
     pub fn new(auth: Arc<dyn ops::KanidmAuthOps>, proxy: Arc<dyn Forwarder>) -> Self {
-        Self { auth, proxy }
+        Self {
+            auth,
+            proxy,
+            rate_limit: Arc::new(ratelimit::AuthRateLimiter::new()),
+        }
     }
 }
 

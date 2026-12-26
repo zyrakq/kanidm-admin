@@ -16,3 +16,9 @@ enabled = true
 
 [testcontainer.mailpit]
 enabled = true
+
+# Dev convenience: expose the standalone customization page (/design)
+# and its authenticated management API. The base config and the
+# production overlay keep page.enabled = false.
+[customization.page]
+enabled = true

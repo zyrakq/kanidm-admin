@@ -10,6 +10,10 @@ dist-ssr
 
 .env
 
+# Local config overrides (loader layer 3 in settings/loader.rs: personal
+# overrides, never committed — see KA-26).
+appsettings.local.toml
+
 target
 
 # Pipelight runtime state (pipeline logs)

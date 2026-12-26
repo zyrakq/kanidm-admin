@@ -60,7 +60,9 @@ export class SaSshTab extends LitElement {
     this.loading = true;
     this.loadError = null;
     try {
-      const raw = await serviceAccountService.sshKeys(this.id);
+      const raw = await authService.withStepUp(() =>
+        serviceAccountService.sshKeys(this.id)
+      );
       this.keys = raw.map(parseSshKeyItem);
     } catch {
       this.loadError = msg('Failed to load SSH keys.');

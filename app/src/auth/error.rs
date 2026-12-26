@@ -24,6 +24,7 @@ pub enum ApiErrorCode {
     KanidmBadRequest,
     KanidmRejected,
     KanidmError,
+    TooManyRequests,
 }
 
 impl ApiErrorCode {
@@ -40,6 +41,7 @@ impl ApiErrorCode {
             Self::KanidmBadRequest => "kanidm_bad_request",
             Self::KanidmRejected => "kanidm_rejected",
             Self::KanidmError => "kanidm_error",
+            Self::TooManyRequests => "too_many_requests",
         }
     }
 
@@ -55,6 +57,7 @@ impl ApiErrorCode {
             Self::KanidmBadRequest => StatusCode::BAD_REQUEST,
             Self::KanidmRejected => StatusCode::UNPROCESSABLE_ENTITY,
             Self::KanidmError => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
         }
     }
 }
@@ -100,6 +103,16 @@ impl ApiError {
 
     pub fn validation_error(message: impl Into<String>) -> Self {
         Self::new(ApiErrorCode::ValidationError, message)
+    }
+
+    /// App-level rate limit hit on login / reauth. Handlers attach the
+    /// `Retry-After` header separately (seconds until the next allowed
+    /// attempt).
+    pub fn too_many_requests() -> Self {
+        Self::new(
+            ApiErrorCode::TooManyRequests,
+            "Too many attempts. Please try again later.",
+        )
     }
 
     /// JSON body in the shared error convention, usable when a response
@@ -244,5 +257,13 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse body");
         assert_eq!(body["error"]["code"], "reauth_required");
         assert!(body["error"]["message"].is_string());
+    }
+
+    #[test]
+    fn too_many_requests_code_and_status() {
+        let error = ApiError::too_many_requests();
+        assert_eq!(error.code, ApiErrorCode::TooManyRequests);
+        assert_eq!(error.code.as_str(), "too_many_requests");
+        assert_eq!(error.code.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }

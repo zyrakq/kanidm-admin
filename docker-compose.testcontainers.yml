@@ -10,6 +10,12 @@
 
 services:
   kanidm-admin:
+    # The runtime image runs as the unprivileged uid/gid 10001
+    # (Dockerfile `USER 10001:10001`). This dev-only override runs the
+    # container as root solely so the mounted host Docker socket
+    # (typically root:docker 0660) is accessible to the app. The
+    # production image stays non-root; never use this override in production.
+    user: "0:0"
     environment:
       # Opt in to the dev container chain ([testcontainer] enabled)
       APP_TESTCONTAINER__ENABLED: ${APP_TESTCONTAINER__ENABLED:-true}

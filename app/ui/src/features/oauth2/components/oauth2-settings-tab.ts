@@ -99,7 +99,9 @@ export class Oauth2SettingsTab extends LitElement {
   private async showSecret(): Promise<void> {
     this.secretLoading = true;
     try {
-      this.secret = await oauth2Service.getBasicSecret(this.id);
+      this.secret = await authService.withStepUp(() =>
+        oauth2Service.getBasicSecret(this.id)
+      );
       if (this.secret === null) {
         notificationService.error(msg('No basic secret available.'));
       }
@@ -125,10 +127,10 @@ export class Oauth2SettingsTab extends LitElement {
     if (this.resetting) return;
     this.resetting = true;
     try {
-      await authService.withStepUp(() =>
-        oauth2Service.update(this.id, { resetSecret: true })
-      );
-      this.secret = await oauth2Service.getBasicSecret(this.id);
+      this.secret = await authService.withStepUp(async () => {
+        await oauth2Service.update(this.id, { resetSecret: true });
+        return oauth2Service.getBasicSecret(this.id);
+      });
       this.copied = false;
       this.resetOpen = false;
       notificationService.success(

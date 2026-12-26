@@ -5,9 +5,15 @@
 # The Dockerfile selects the cargo feature set through the CARGO_BUILD_FLAGS
 # build arg, so there is one pipeline per shipped image variant:
 #
-#   docker-build            -> kanidm-admin:local            (default: customization + testcontainer)
-#   docker-build-customization -> kanidm-admin:local-customization (--no-default-features --features customization)
-#   docker-build-minimal    -> kanidm-admin:local-minimal    (--no-default-features)
+#   docker-build               -> kanidm-admin:local               (published default/latest: --no-default-features --features customization)
+#   docker-build-customization -> kanidm-admin:local-customization (alias: same flags as docker-build)
+#   docker-build-minimal       -> kanidm-admin:local-minimal       (--no-default-features)
+#
+# Note the local pipelines no longer build the Dockerfile's no-arg default
+# feature set (customization + testcontainer): published images do not ship
+# the dev-only testcontainer feature, so the pipeline passes the same build
+# arg as the release workflow. `docker compose up -d` still builds the
+# no-arg default because compose passes no build args.
 #
 # Tag names mirror the release workflow's ghcr.io tags
 # (X.Y.Z / X.Y.Z-customization / X.Y.Z-minimal), so the local check builds
@@ -17,14 +23,18 @@
 name = "docker-build"
 
 [[pipelines.steps]]
-name = "build production image (default features)"
-commands = ["docker build -t kanidm-admin:local ."]
+name = "build production image (default/latest, customization feature set)"
+commands = [
+  "docker build --build-arg 'CARGO_BUILD_FLAGS=--no-default-features --features customization' -t kanidm-admin:local .",
+]
 
 [[pipelines]]
 name = "docker-build-customization"
 
+# Alias pipeline: same feature set as docker-build, kept so the CI check
+# mirrors the release workflow's -customization alias tag.
 [[pipelines.steps]]
-name = "build production image (customization only)"
+name = "build production image (customization alias)"
 commands = [
   "docker build --build-arg 'CARGO_BUILD_FLAGS=--no-default-features --features customization' -t kanidm-admin:local-customization .",
 ]

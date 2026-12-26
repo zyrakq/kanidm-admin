@@ -9,7 +9,10 @@
 // `#[serde(default)]` + `Default` pattern as kanidm_container.rs.
 //
 // [customization.page] toggles the standalone customization page
-// (management API + footer link); enabled by default.
+// (management API + footer link); disabled by default (KA-01): the
+// mutating management API is an authenticated write surface, so it must
+// be opted into explicitly. The shipped dev/docker overlays turn it on;
+// production leaves it off.
 
 use serde::Deserialize;
 
@@ -38,17 +41,23 @@ pub struct ThemeSettings {
 /// read-only manifest and asset serving (`GET /customization/{slot}`)
 /// are never gated — the site header logo, login page and favicon
 /// resolve their overrides through the manifest on every page.
+///
+/// Disabled when the key is absent (`enabled: false`): the management
+/// API can rewrite the branding and theme CSS every visitor loads, so it
+/// is opt-in. The base `appsettings.toml` and `appsettings.production.toml`
+/// set it explicitly to `false`; `appsettings.development.toml` and
+/// `appsettings.docker.toml` set `true` for the dev chain.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct PageSettings {
-    /// Whether the standalone customization page is enabled.
+    /// Whether the standalone customization page is enabled. Default: false.
     pub enabled: bool,
 }
 
 impl Default for PageSettings {
     fn default() -> Self {
-        // Enabled by default: preserves the pre-flag behavior for
-        // existing deployments whose TOML files never mention the key.
-        Self { enabled: true }
+        // Secure default (KA-01): a deployment that never mentions
+        // [customization.page] does not expose the management API.
+        Self { enabled: false }
     }
 }
 

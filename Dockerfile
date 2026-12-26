@@ -1,16 +1,20 @@
 # The image ships one binary; the cargo feature set is selected through the
 # CARGO_BUILD_FLAGS build arg so the same Dockerfile produces three variants:
-#   ""                                          -> default: customization + testcontainer
-#   "--no-default-features --features customization" -> customization only
-#   "--no-default-features"                     -> minimal (no features)
-# The default (no build arg) matches `cargo build --release` and keeps
-# `docker compose up -d` and its testcontainers override fully working.
+#   ""                                                -> Cargo default features: customization + testcontainer
+#   "--no-default-features --features customization"  -> customization only
+#   "--no-default-features"                           -> minimal (no features)
+# The no-build-arg default matches a plain `cargo build --release` and is
+# what `docker compose up -d` (no build args) and its testcontainers override
+# need. Published images (release.yml / pipelight.toml) pass the flags
+# explicitly: the default/latest tag and its -customization alias are built
+# with `--no-default-features --features customization`, so they do not ship
+# the dev-only testcontainer feature (and its container-driver crates).
 ARG CARGO_BUILD_FLAGS=""
 
 ###############################################################################
 # Stage 1 — Frontend (Bun)
 ###############################################################################
-FROM oven/bun:1-debian AS frontend-builder
+FROM oven/bun:1-debian@sha256:5093ee12bc622d7a9bff71ead39a6f248e68d4161646ed6a208daa9464464709 AS frontend-builder
 
 WORKDIR /build
 
@@ -24,11 +28,16 @@ RUN bun run build
 ###############################################################################
 # Stage 2 — Rust backend
 ###############################################################################
-FROM rust:1-bookworm AS rust-builder
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS rust-builder
 
 # No system packages are required: the dependency graph (axum, tokio,
 # tower-http, serde, tracing, config, dotenvy, rust-embed) is 100% pure-Rust
-# with no OpenSSL/cmake/clang linkage and no git dependencies.
+# with no OpenSSL/cmake/clang linkage and no git dependencies. The former
+# rev-pinned bisync [patch.crates-io] git dependency is gone: the lockfile
+# resolves kanidm_proto/kanidm_client to 1.12.4, whose build-time
+# kanidm_build_profiles 1.12.4 pulls gix from crates.io and no longer needs
+# bisync (the patch was removed from the workspace manifest). Cargo.lock is
+# the single source of truth and both cargo invocations below use --locked.
 
 # build.rs is a fast no-op in this stage: bun and ui sources are absent,
 # the prebuilt dist from stage 1 is embedded by rust-embed instead.
@@ -55,7 +64,7 @@ WORKDIR /workspace
 COPY Cargo.toml Cargo.lock ./
 COPY app/Cargo.toml ./app/
 RUN mkdir -p app/src && printf 'fn main() {}' > app/src/main.rs
-RUN cargo build --release ${CARGO_BUILD_FLAGS} || true
+RUN cargo build --release --locked ${CARGO_BUILD_FLAGS} || true
 
 # ── Real build ────────────────────────────────────────────────────────────────
 COPY app/build.rs                      ./app/
@@ -67,12 +76,12 @@ COPY app/appsettings.production.toml   ./app/
 # release binary at compile time.
 COPY --from=frontend-builder /build/dist ./app/ui/dist
 
-RUN touch app/src/main.rs && cargo build --release ${CARGO_BUILD_FLAGS}
+RUN touch app/src/main.rs && cargo build --release --locked ${CARGO_BUILD_FLAGS}
 
 ###############################################################################
 # Stage 3 — Runtime (slim)
 ###############################################################################
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -81,6 +90,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # CARGO_MANIFEST_DIR = /workspace/app is compiled into the binary at build time.
 # Settings::load() reads appsettings from this path.
 WORKDIR /workspace/app
+
+# ── Unprivileged runtime user ─────────────────────────────────────────────────
+# groupadd/useradd come from the `passwd` package, already present in
+# debian:bookworm-slim (no extra apt packages needed). Fixed ids so bind
+# mounts and volume ownership stay predictable across rebuilds.
+RUN groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid 10001 --home-dir /workspace/app \
+        --no-create-home --shell /usr/sbin/nologin app
+
+# Writable directories the app actually touches at runtime:
+#   customization/  default customization store dir (<manifest_dir>/customization)
+#   logs/           testcontainer run-file capture (logs/testcontainers/<container>/)
+# Config files stay root-owned and world-readable; only these dirs are
+# owned by the runtime user.
+RUN mkdir -p /workspace/app/customization /workspace/app/logs \
+    && chown 10001:10001 /workspace/app/customization /workspace/app/logs
 
 # ── Binary (frontend assets are embedded — no dist directory needed) ──────
 COPY --from=rust-builder /workspace/target/release/kanidm-admin /usr/local/bin/kanidm-admin
@@ -96,5 +121,8 @@ COPY app/appsettings.docker.toml     ./
 EXPOSE 4000
 
 ENV APP_ENV=production
+
+# Drop root for the runtime process (fixed uid/gid, matching the chown above).
+USER 10001:10001
 
 CMD ["kanidm-admin"]

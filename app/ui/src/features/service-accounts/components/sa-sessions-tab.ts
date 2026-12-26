@@ -32,7 +32,9 @@ export class SaSessionsTab extends LitElement {
     if (!this.id) return;
     this.loading = true;
     try {
-      this.sessions = await serviceAccountService.sessions(this.id);
+      this.sessions = await authService.withStepUp(() =>
+        serviceAccountService.sessions(this.id)
+      );
     } catch {
       notificationService.error(msg('Failed to load sessions.'));
     } finally {

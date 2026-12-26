@@ -1,6 +1,7 @@
 // System settings service — every call goes through the backend proxy
 // (/api/kanidm/*). Endpoints mirror the vendored kanidm client
-// (libs/client/src/system.rs); writes are wrapped in withStepUp by the
+// (libs/client/src/system.rs). Writes — and the /_attr GET list routes —
+// require a live write window and are wrapped in withStepUp by the
 // calling components (D8).
 
 import { apiFetch } from '@/shared/services/http-client';

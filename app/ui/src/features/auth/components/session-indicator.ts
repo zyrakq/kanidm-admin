@@ -99,7 +99,14 @@ export class SessionIndicator extends LitElement {
   }
 
   private async handleSignOut(): Promise<void> {
-    await authService.signOut();
+    try {
+      await authService.signOut();
+    } catch {
+      // The server session is still alive (e.g. Kanidm unreachable):
+      // keep the user signed in and let them retry.
+      notificationService.error(msg('Sign out failed. Please try again.'));
+      return;
+    }
     window.location.assign('/');
   }
 

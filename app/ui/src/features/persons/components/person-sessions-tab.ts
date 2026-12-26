@@ -31,7 +31,9 @@ export class PersonSessionsTab extends LitElement {
     if (!this.id) return;
     this.loading = true;
     try {
-      this.sessions = await personService.sessions(this.id);
+      this.sessions = await authService.withStepUp(() =>
+        personService.sessions(this.id)
+      );
     } catch {
       notificationService.error(msg('Failed to load sessions.'));
     } finally {

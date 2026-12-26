@@ -2,6 +2,7 @@ import { LitElement, html, nothing } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import { msg, str } from '@lit/localize';
 import { localized } from '@/features/localization';
+import { authService } from '@/features/auth';
 import { kanidmStatusService } from '../services/kanidm-status.service';
 import type { KanidmStatus } from '../services/kanidm-status.service';
 import { footerInfoStyles } from './footer-info.styles';
@@ -13,6 +14,8 @@ const STATUS_POLL_INTERVAL_MS = 30_000;
 @localized()
 export class FooterInfo extends LitElement {
   @state() private status: KanidmStatus | null = null;
+  /** Design management needs a session; the footer also renders publicly. */
+  @state() private authenticated = false;
 
   private poller: number | null = null;
 
@@ -20,6 +23,9 @@ export class FooterInfo extends LitElement {
     super.connectedCallback();
     // Paint the last known state instantly (SPA re-mounts), then refresh.
     this.status = kanidmStatusService.getLastKnownStatus();
+    this.authenticated = authService.isAuthenticated();
+    void authService.init().then(() => this.syncAuth());
+    window.addEventListener('auth-state-changed', this.handleAuthChanged);
     void this.refreshStatus();
     this.poller = window.setInterval(
       () => void this.refreshStatus(),
@@ -29,10 +35,19 @@ export class FooterInfo extends LitElement {
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
+    window.removeEventListener('auth-state-changed', this.handleAuthChanged);
     if (this.poller !== null) {
       window.clearInterval(this.poller);
       this.poller = null;
     }
+  }
+
+  private handleAuthChanged = (): void => {
+    this.syncAuth();
+  };
+
+  private syncAuth(): void {
+    this.authenticated = authService.isAuthenticated();
   }
 
   private async refreshStatus(): Promise<void> {
@@ -106,7 +121,7 @@ export class FooterInfo extends LitElement {
           <div class="left">${this.renderStatus()}</div>
           <div class="spacer"></div>
           <div class="right">
-            ${this.status?.customizationPage
+            ${this.status?.customizationPage && this.authenticated
               ? html`
                   <a class="design-link" href="/design">${msg('Design')}</a>
                   <span class="separator">•</span>

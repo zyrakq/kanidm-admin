@@ -47,7 +47,7 @@ export class MessagesPage extends LitElement {
     try {
       this.messages =
         this.activeTab === 'ready'
-          ? await messageService.listReady()
+          ? await authService.withStepUp(() => messageService.listReady())
           : await messageService.list();
     } catch (error) {
       this.toastError(error, msg('Failed to load messages'));

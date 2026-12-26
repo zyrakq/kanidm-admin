@@ -1,0 +1,61 @@
+# Automated dependency advisory scanning (KA-03 / KA-09).
+#
+# Read-only: this workflow only queries advisory databases — RustSec through
+# cargo-audit and the npm advisory endpoint through `bun audit`. It never
+# pushes, never modifies the repository, and uses no secrets beyond the
+# built-in, read-only GITHUB_TOKEN that the audit action needs to open
+# GitHub issues/checks for findings.
+#
+# Runs on every push and pull request, on a weekly schedule, and on demand.
+name: security
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '23 5 * * 1'   # Mondays, 05:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-audit:
+    name: Rust advisory scan (cargo audit)
+    runs-on: ubuntu-latest
+    # The workflow default is contents: read; rustsec/audit-check additionally
+    # reports its result as a GitHub check run, which needs checks: write.
+    # Nothing else is granted (no issues: write — scheduled runs only log).
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # rustsec/audit-check runs `cargo audit` against Cargo.lock and fails the
+      # check when an advisory matches.
+      - name: Run cargo audit
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  js-audit:
+    name: JavaScript advisory scan (bun audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app/ui
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: latest
+
+      # `bun audit` reads app/ui/bun.lock (no node_modules needed), queries the
+      # npm advisory endpoint, and exits non-zero if any advisory matches.
+      - name: Run bun audit
+        run: bun audit

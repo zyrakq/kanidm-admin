@@ -10,12 +10,13 @@ use std::path::Path;
 use axum::{
     body::Body,
     http::{header, StatusCode, Uri},
-    response::Response,
-    routing::get,
-    Router,
+    response::{IntoResponse, Response},
+    routing::{any, get},
+    Json, Router,
 };
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::auth::error::{ApiError, ApiErrorCode};
 use crate::auth::handlers::routes as auth_routes;
 use crate::auth::AppState;
 use crate::frontend_assets::Assets;
@@ -69,7 +70,21 @@ fn build_core(state: AppState, status_state: StatusAppState) -> Router {
         .merge(auth_routes())
         .merge(crate::proxy::bulk::routes())
         .merge(crate::proxy::handler::routes())
+        // KA-23: unknown /api/* paths must return a JSON 404 instead of
+        // falling through to the SPA index.html. The catch-all is a normal
+        // route, so it wins over the static/embedded fallback (which only
+        // handles requests no route matched) while more specific routes
+        // such as /api/health, /api/auth/*, /api/kanidm/{*path} and the
+        // customization routes still take precedence.
+        .route("/api", any(api_not_found))
+        .route("/api/{*rest}", any(api_not_found))
         .with_state(state)
+}
+
+/// JSON 404 for any `/api` path that no real API route matched.
+async fn api_not_found() -> Response {
+    let error = ApiError::new(ApiErrorCode::NotFound, "Unknown API endpoint.");
+    (error.code.status(), Json(error.body())).into_response()
 }
 
 /// Attach the SPA fallback service chosen by `frontend.serve_from`.
@@ -182,4 +197,99 @@ async fn health_check() -> &'static str {
 
 async fn hello_handler() -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({"message": "Hello!"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    /// Mirrors the route precedence in `build_core`: specific API routes
+    /// (static, prefixed wildcard and exact), the `/api` catch-alls, and an
+    /// SPA fallback that answers HTML.
+    fn test_router() -> Router {
+        Router::new()
+            .route("/api/health", get(health_check))
+            .route("/api/kanidm/{*path}", any(|| async { "proxied" }))
+            .route("/api/customization", get(|| async { "manifest" }))
+            .route("/api/bulk-delete", any(|| async { "bulk" }))
+            .route("/api", any(api_not_found))
+            .route("/api/{*rest}", any(api_not_found))
+            .fallback(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/html")],
+                    "<html>spa</html>",
+                )
+            })
+    }
+
+    async fn send_request(uri: &str) -> Response {
+        test_router()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("router call")
+    }
+
+    #[tokio::test]
+    async fn unknown_api_path_is_404_json() {
+        let response = send_request("/api/nope").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(content_type.starts_with("application/json"), "content-type: {content_type}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["error"]["code"], serde_json::json!("not_found"));
+        assert!(body["error"]["message"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn bare_api_path_is_404_json() {
+        let response = send_request("/api").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["error"]["code"], serde_json::json!("not_found"));
+    }
+
+    #[tokio::test]
+    async fn known_api_route_is_not_shadowed() {
+        let response = send_request("/api/health").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&bytes[..], b"OK");
+    }
+
+    #[tokio::test]
+    async fn nested_and_static_api_routes_are_not_shadowed_by_catch_all() {
+        for (uri, expected) in [
+            ("/api/kanidm/v1/person", "proxied"),
+            ("/api/customization", "manifest"),
+            ("/api/bulk-delete", "bulk"),
+        ] {
+            let response = send_request(uri).await;
+            assert_eq!(response.status(), StatusCode::OK, "uri: {uri}");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&bytes[..], expected.as_bytes(), "uri: {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_api_path_still_falls_back_to_spa() {
+        let response = send_request("/some-spa-route").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&bytes[..], b"<html>spa</html>");
+    }
 }

@@ -7,11 +7,13 @@ import { LitElement, css, html } from 'lit';
 import { customElement, property, query, state } from 'lit/decorators.js';
 import { msg } from '@lit/localize';
 import { localized } from '@/features/localization';
+import { authService } from '@/features/auth';
 import { notificationService } from '@/features/notifications';
 import '@/shared/components/confirm-dialog';
 import '@/shared/components/ui-button';
 import '@/shared/components/ui-card';
 import { customizationService } from '../services/customization.service';
+import { customizationErrorText } from '../utils/customization-errors';
 import type { CustomizationSlot } from '../types/customization.types';
 
 @customElement('customization-slot-card')
@@ -42,12 +44,16 @@ export class CustomizationSlotCard extends LitElement {
     if (this.busy) return;
     this.busy = true;
     try {
-      await customizationService.upload(this.slot, file);
+      await authService.withStepUp(() =>
+        customizationService.upload(this.slot, file)
+      );
       this.previewMissing = false;
       this.version += 1;
       notificationService.success(msg('Image uploaded.'));
-    } catch {
-      notificationService.error(msg('Failed to upload the image.'));
+    } catch (error) {
+      notificationService.error(
+        customizationErrorText(error, msg('Failed to upload the image.'))
+      );
     } finally {
       this.busy = false;
     }
@@ -57,13 +63,17 @@ export class CustomizationSlotCard extends LitElement {
     if (this.removing) return;
     this.removing = true;
     try {
-      await customizationService.remove(this.slot);
+      await authService.withStepUp(() =>
+        customizationService.remove(this.slot)
+      );
       this.removeOpen = false;
       this.previewMissing = false;
       this.version += 1;
       notificationService.success(msg('Image removed.'));
-    } catch {
-      notificationService.error(msg('Failed to remove the image.'));
+    } catch (error) {
+      notificationService.error(
+        customizationErrorText(error, msg('Failed to remove the image.'))
+      );
     } finally {
       this.removing = false;
     }
