@@ -1,268 +1,203 @@
 // app/src/auth/profile.rs
 //
-// GET /api/auth/profile — the signed-in user plus their Kanidm groups.
-// The user projection comes from the local token decode (identical to
-// /api/auth/session); the groups come from a whoami roundtrip, with
-// memberof UUIDs resolved through the builtin known_groups table.
+// GET /api/auth/profile — the signed-in user plus their group names.
+//
+// Both come from the server-side session (the ID token `groups` claim,
+// captured at login and re-checked/updated on every token refresh).
+// The profile response keeps the frontend shape
+// `{user, groups: [{uuid, name}]}`; the group `uuid` is always "" because
+// the OIDC `groups_name` scope yields group names, not UUIDs, and the UI
+// only uses names. No Kanidm roundtrip is needed per request.
 
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
-use time::OffsetDateTime;
 
-use super::cookie::build_clear_cookie;
-use super::error::{map_auth_error, ApiError};
-use super::handlers::{cookie_token, session_user};
-use super::known_groups::{resolve_groups, ProfileGroup};
-use super::token::{decode_user_auth_token, is_active, session_view};
+use super::session::{clear_cookie_error_response, load_session, SessionUser};
 use super::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/auth/profile", get(profile))
 }
 
+/// One group in the profile response.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileGroup {
+    /// Always empty: group names come from the ID token, not UUIDs.
+    pub uuid: String,
+    pub name: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileResponse {
-    pub user: super::handlers::SessionUser,
+    pub user: SessionUser,
     pub groups: Vec<ProfileGroup>,
 }
 
+/// GET /api/auth/profile — session required; 401 `session_expired`
+/// clears the stale cookie (via `load_session` failure handling).
 pub async fn profile(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let Some(token) = cookie_token(&headers) else {
-        return ApiError::session_expired().into_response();
+    let session = match load_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(error) => return clear_cookie_error_response(error),
     };
-    let uat = match decode_user_auth_token(token) {
-        Ok(uat) => uat,
-        Err(_) => return ApiError::session_expired().into_response(),
-    };
-    if !is_active(&uat, OffsetDateTime::now_utc()) {
-        return expired_profile_response();
-    }
-
-    let entry = match state.auth.whoami_entry(token).await {
-        Ok(Some(entry)) => entry,
-        // Kanidm rejected the session server-side.
-        Ok(None) => return expired_profile_response(),
-        Err(error) => return map_auth_error(error).into_response(),
-    };
-
-    let memberof = entry.attrs.get("memberof").cloned().unwrap_or_default();
-    let view = session_view(&uat);
+    let groups = session
+        .groups
+        .iter()
+        .map(|name| ProfileGroup {
+            uuid: String::new(),
+            name: name.clone(),
+        })
+        .collect();
     (
         StatusCode::OK,
         Json(ProfileResponse {
-            user: session_user(&view),
-            groups: resolve_groups(&memberof),
+            user: session.user,
+            groups,
         }),
     )
         .into_response()
 }
 
-/// 401 session_expired plus a Set-Cookie clearing the stale cookie.
-fn expired_profile_response() -> Response {
-    let error = ApiError::session_expired();
-    (
-        error.code.status(),
-        [(header::SET_COOKIE, build_clear_cookie())],
-        Json(error.body()),
-    )
-        .into_response()
-}
-
 // ---------------------------------------------------------------------------
-// Tests (mock-based, no live Kanidm)
+// Tests (mock OIDC provider + seeded sessions; no live Kanidm)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::cookie::SESSION_COOKIE_NAME;
-    use crate::auth::ops::test_support::{MockAuthOps, MockWhoami};
-    use crate::auth::token::test_support::fixture_token;
+    use crate::auth::oidc::test_support::MockOidc;
+    use crate::auth::test_support as ts;
     use crate::proxy::forwarder::test_support::MockForwarder;
     use axum::body::{to_bytes, Body};
-    use axum::http::Request;
-    use kanidm_proto::internal::UatPurpose;
-    use kanidm_proto::v1::Entry;
-    use serde_json::json;
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
-    use time::{Duration, OffsetDateTime};
+    use axum::http::{header, Request};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn router_with(mock: MockAuthOps) -> Router {
-        routes().with_state(AppState::new(
-            Arc::new(mock),
-            Arc::new(MockForwarder::default()),
-        ))
+    fn router_with_mock(mock: &MockOidc) -> (Router, AppState) {
+        let state = ts::app_state_for_mock(mock, Arc::new(MockForwarder::default()));
+        (routes().with_state(state.clone()), state)
+    }
+
+    fn get_with_cookie(uri: &str, cookie: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .expect("build request")
     }
 
     async fn json_body(response: Response) -> serde_json::Value {
         let bytes = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read body");
-        serde_json::from_slice(&bytes).expect("parse json body")
+        serde_json::from_slice(&bytes).expect("parse json")
     }
 
-    fn set_cookie(response: &Response) -> Option<String> {
+    fn has_clear_cookie(response: &Response) -> bool {
         response
             .headers()
             .get_all(header::SET_COOKIE)
             .iter()
-            .find_map(|value| value.to_str().ok().map(str::to_string))
-    }
-
-    fn get_with_cookie(uri: &str, cookie: &str) -> Request<Body> {
-        Request::builder()
-            .uri(uri)
-            .header("cookie", cookie)
-            .body(Body::empty())
-            .expect("build request")
-    }
-
-    fn valid_token() -> String {
-        fixture_token(
-            "idm_admin@example.com",
-            Some(OffsetDateTime::now_utc() + Duration::hours(1)),
-            UatPurpose::ReadOnly,
-        )
+            .filter_map(|value| value.to_str().ok())
+            .any(|cookie| cookie.contains("Max-Age=0"))
     }
 
     #[tokio::test]
-    async fn profile_resolves_builtin_uuids_to_names() {
-        let token = valid_token();
-        let entry = Entry {
-            attrs: BTreeMap::from([(
-                "memberof".to_string(),
-                vec!["00000000-0000-0000-0000-000000000013".to_string()],
-            )]),
-        };
-        let mock = MockAuthOps {
-            whoami: Mutex::new(Some(MockWhoami::Entry(entry))),
-            ..Default::default()
-        };
+    async fn profile_returns_user_and_group_names_from_session() {
+        let mock = MockOidc::start().await;
+        let (app, state) = router_with_mock(&mock);
+        let mut session = ts::admin_session(crate::auth::session::now_unix());
+        session.groups = vec!["idm_admins".to_string(), "idm_people_admins".to_string()];
+        let session_id = ts::seed_session(&state, session);
 
-        let response = router_with(mock)
+        let response = app
             .oneshot(get_with_cookie(
                 "/api/auth/profile",
-                &format!("{}={token}", SESSION_COOKIE_NAME),
+                &ts::session_cookie(&session_id),
             ))
             .await
-            .expect("router call");
-
+            .expect("profile call");
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
-        assert_eq!(body["user"]["username"], "idm_admin@example.com");
-        assert_eq!(body["groups"][0]["name"], "idm_people_admins");
+        assert_eq!(body["user"]["id"], "0f8e1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b");
+        assert_eq!(body["user"]["username"], "idm_admin");
+        assert_eq!(body["user"]["displayName"], "Idm Admin");
         assert_eq!(
-            body["groups"][0]["uuid"],
-            "00000000-0000-0000-0000-000000000013"
+            body["groups"],
+            serde_json::json!([
+                { "uuid": "", "name": "idm_admins" },
+                { "uuid": "", "name": "idm_people_admins" }
+            ])
         );
     }
 
     #[tokio::test]
-    async fn profile_without_memberof_returns_empty_groups() {
-        let token = valid_token();
-        let entry = Entry {
-            attrs: BTreeMap::new(),
-        };
-        let mock = MockAuthOps {
-            whoami: Mutex::new(Some(MockWhoami::Entry(entry))),
-            ..Default::default()
-        };
-
-        let response = router_with(mock)
-            .oneshot(get_with_cookie(
-                "/api/auth/profile",
-                &format!("{}={token}", SESSION_COOKIE_NAME),
-            ))
+    async fn profile_without_cookie_returns_401_and_clear_cookie() {
+        let mock = MockOidc::start().await;
+        let (app, _) = router_with_mock(&mock);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/profile")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
             .await
-            .expect("router call");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = json_body(response).await;
-        assert_eq!(body["groups"], json!([]));
-    }
-
-    #[tokio::test]
-    async fn profile_without_cookie_returns_401() {
-        let response = router_with(MockAuthOps::default())
-            .oneshot(get_with_cookie("/api/auth/profile", "theme=dark"))
-            .await
-            .expect("router call");
-
+            .expect("profile call");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(has_clear_cookie(&response));
         let body = json_body(response).await;
         assert_eq!(body["error"]["code"], "session_expired");
     }
 
     #[tokio::test]
-    async fn profile_with_unauthenticated_upstream_clears_cookie() {
-        let token = valid_token();
-        // Default mock: whoami = None -> Unauthenticated upstream.
-        let mock = MockAuthOps::default();
+    async fn profile_with_expired_session_returns_401_and_removes_session() {
+        let mock = MockOidc::start().await;
+        let (app, state) = router_with_mock(&mock);
+        let mut session = ts::admin_session(crate::auth::session::now_unix());
+        session.session_expires_at = crate::auth::session::now_unix() - 5;
+        let session_id = ts::seed_session(&state, session);
 
-        let response = router_with(mock)
+        let response = app
             .oneshot(get_with_cookie(
                 "/api/auth/profile",
-                &format!("{}={token}", SESSION_COOKIE_NAME),
+                &ts::session_cookie(&session_id),
             ))
             .await
-            .expect("router call");
-
+            .expect("profile call");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let cookie = set_cookie(&response).expect("set-cookie header");
+        assert!(has_clear_cookie(&response));
+        assert!(state.sessions.get(&session_id).is_none());
         let body = json_body(response).await;
         assert_eq!(body["error"]["code"], "session_expired");
-        assert!(cookie.contains("Max-Age=0"), "cookie: {cookie}");
     }
 
     #[tokio::test]
-    async fn profile_with_unreachable_kanidm_returns_502() {
-        let token = valid_token();
-        let mock = MockAuthOps {
-            whoami: Mutex::new(Some(MockWhoami::Unreachable)),
-            ..Default::default()
-        };
-
-        let response = router_with(mock)
-            .oneshot(get_with_cookie(
-                "/api/auth/profile",
-                &format!("{}={token}", SESSION_COOKIE_NAME),
-            ))
-            .await
-            .expect("router call");
-
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let body = json_body(response).await;
-        assert_eq!(body["error"]["code"], "kanidm_unreachable");
-    }
-
-    #[tokio::test]
-    async fn profile_with_expired_token_returns_401() {
-        let token = fixture_token(
-            "idm_admin@example.com",
-            Some(OffsetDateTime::now_utc() - Duration::minutes(1)),
-            UatPurpose::ReadOnly,
-        );
-        let mock = MockAuthOps::default();
-
-        let response = router_with(mock)
-            .oneshot(get_with_cookie(
-                "/api/auth/profile",
-                &format!("{}={token}", SESSION_COOKIE_NAME),
-            ))
-            .await
-            .expect("router call");
-
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let cookie = set_cookie(&response).expect("set-cookie header");
-        let body = json_body(response).await;
-        assert_eq!(body["error"]["code"], "session_expired");
-        assert!(cookie.contains("Max-Age=0"), "cookie: {cookie}");
+    async fn profile_with_garbage_cookie_returns_401() {
+        let mock = MockOidc::start().await;
+        let (app, _) = router_with_mock(&mock);
+        for cookie in [
+            "theme=dark".to_string(),
+            format!("{}=junk", crate::auth::cookie::SESSION_COOKIE_NAME),
+            format!("{}=abc", crate::auth::cookie::SESSION_COOKIE_NAME),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(get_with_cookie("/api/auth/profile", &cookie))
+                .await
+                .expect("profile call");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "cookie {cookie:?}"
+            );
+            assert!(has_clear_cookie(&response));
+        }
     }
 }

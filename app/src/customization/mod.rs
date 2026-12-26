@@ -7,5 +7,5 @@ pub mod handlers;
 pub mod sanitize;
 pub mod store;
 
-pub use handlers::{management_router, serving_router};
+pub use handlers::{management_router, serving_router, CustomizationState};
 pub use store::CustomizationStore;

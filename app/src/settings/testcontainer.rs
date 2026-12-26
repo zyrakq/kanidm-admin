@@ -16,10 +16,10 @@ const DEFAULT_MODE: &str = "auto";
 /// Default shared Docker network for the dev containers.
 const DEFAULT_NETWORK: &str = "kanidm-admin-dev";
 
-/// Default images, pinned to the kanidm_client version the
-/// workspace uses (1.11.1).
-const DEFAULT_KANIDM_IMAGE: &str = "kanidm/server:1.11.1";
-const DEFAULT_SENDER_IMAGE: &str = "kanidm/tools:1.11.1";
+/// Default images, aligned with the [testcontainer.*] image pins in
+/// `appsettings.toml` (the dev chain the app actually runs).
+const DEFAULT_KANIDM_IMAGE: &str = "kanidm/server:1.11.2";
+const DEFAULT_SENDER_IMAGE: &str = "kanidm/tools:1.11.2";
 const DEFAULT_MAILPIT_IMAGE: &str = "axllent/mailpit:v1.31.2";
 
 /// Default host port for the mailpit UI — published loopback-only
@@ -228,10 +228,10 @@ mod tests {
         assert_eq!(s.mode, "auto");
         assert_eq!(s.network, "kanidm-admin-dev");
         assert!(!s.kanidm.enabled);
-        assert_eq!(s.kanidm.image, "kanidm/server:1.11.1");
+        assert_eq!(s.kanidm.image, "kanidm/server:1.11.2");
         assert_eq!(s.kanidm.host_port, 4001);
         assert!(!s.kanidm_mail_sender.enabled);
-        assert_eq!(s.kanidm_mail_sender.image, "kanidm/tools:1.11.1");
+        assert_eq!(s.kanidm_mail_sender.image, "kanidm/tools:1.11.2");
         assert!(!s.mailpit.enabled);
         assert_eq!(s.mailpit.image, "axllent/mailpit:v1.31.2");
         assert_eq!(s.mailpit.ui_port, 8025);
@@ -252,7 +252,7 @@ mod tests {
         assert!(s.kanidm.enabled);
         assert_eq!(s.kanidm.host_port, 4002);
         assert_eq!(
-            s.kanidm.image, "kanidm/server:1.11.1",
+            s.kanidm.image, "kanidm/server:1.11.2",
             "absent image keeps the pinned default"
         );
         assert!(s.mailpit.enabled);
@@ -270,7 +270,7 @@ mod tests {
         "#};
         let s = from_toml(toml).expect("kebab alias deserializes");
         assert!(s.kanidm_mail_sender.enabled);
-        assert_eq!(s.kanidm_mail_sender.image, "kanidm/tools:1.11.1");
+        assert_eq!(s.kanidm_mail_sender.image, "kanidm/tools:1.11.2");
     }
 
     #[test]

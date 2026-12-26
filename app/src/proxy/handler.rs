@@ -1,13 +1,15 @@
 // app/src/proxy/handler.rs
 //
 // The catch-all reverse proxy: /api/kanidm/{*path} -> {kanidm}/{path}.
-// Pipeline: cookie -> local token decode (401 envelope) -> normalize the
-// upstream target + allowlist the normalized path (403; traversal,
-// `//`, backslashes, control chars and %2f/%5c are rejected) ->
-// write-privilege precheck for write methods AND the state-changing GET
+// Pipeline: session cookie -> server-side session lookup (401 envelope +
+// cookie clear; may refresh the ID token) -> normalize the upstream
+// target + allowlist the normalized path (403; traversal, `//`,
+// backslashes, control chars and %2f/%5c are rejected) -> write-window
+// precheck from the session for write methods AND the state-changing GET
 // endpoints `_credential/_update_intent[/ttl]` and `_message/_send_test`
-// (403 reauth_required, BEFORE any upstream call, so
-// withStepUp works for every proxied write) -> forward (bearer,
+// (403 reauth_required, BEFORE any upstream call, so withStepUp works
+// for every proxied write) -> forward (upstream Bearer is the configured
+// Kanidm API token — never the session cookie value or the OIDC tokens;
 // content-type verbatim, buffered body, normalized path+query) -> map
 // response (status preserved, error envelope, capped upstream text).
 
@@ -17,14 +19,12 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
-use time::OffsetDateTime;
 
 use super::allowlist::{is_allowed, normalize_upstream_target};
 use super::error_map::map_upstream_error;
 use super::forwarder::ForwardRequest;
 use crate::auth::error::{ApiError, ApiErrorCode};
-use crate::auth::handlers::{cookie_token, expired_response};
-use crate::auth::token::{decode_user_auth_token, is_active, write_privilege};
+use crate::auth::session::{clear_cookie_error_response, load_session, now_unix};
 use crate::auth::AppState;
 
 /// Body limit for proxied requests (image uploads are the largest
@@ -53,18 +53,13 @@ pub async fn proxy(State(state): State<AppState>, request: Request) -> Response 
         .unwrap_or(&path_and_query)
         .to_string();
 
-    // 1. Session cookie -> token (401 + clear cookie when absent/expired).
-    let Some(token) = cookie_token(&parts.headers) else {
-        return expired_response();
+    // 1. Server-side session lookup (401 + clear cookie when absent,
+    //    expired or invalidated; may refresh the ID token via the
+    //    provider before returning).
+    let session = match load_session(&state, &parts.headers).await {
+        Ok(session) => session,
+        Err(error) => return clear_cookie_error_response(error),
     };
-    let uat = match decode_user_auth_token(token) {
-        Ok(uat) => uat,
-        Err(_) => return expired_response(),
-    };
-    let now = OffsetDateTime::now_utc();
-    if !is_active(&uat, now) {
-        return expired_response();
-    }
 
     // 2. Parse + normalize the upstream target, THEN allowlist it, and
     //    forward exactly the parsed path+query (never the raw string).
@@ -85,17 +80,9 @@ pub async fn proxy(State(state): State<AppState>, request: Request) -> Response 
     //    `_credential/_update_intent[/<ttl>]` and `_message/_send_test`
     //    require an active write window (KA-27). Read-only `_`-prefixed
     //    GETs (attribute, image, status, token views, ...) stay allowed.
-    if requires_write_window(&method, &upstream_target.path)
-        && !matches!(
-            write_privilege(&uat, now),
-            kanidm_proto::internal::PrivilegesActive::True
-        )
+    if requires_write_window(&method, &upstream_target.path) && !session.write_privilege(now_unix())
     {
-        return ApiError::new(
-            ApiErrorCode::ReauthRequired,
-            "This operation requires elevated privileges. Re-authenticate to continue.",
-        )
-        .into_response();
+        return ApiError::reauth_required().into_response();
     }
 
     // 4. Buffer the body (DELETE-with-body must survive: system badlist
@@ -127,7 +114,10 @@ pub async fn proxy(State(state): State<AppState>, request: Request) -> Response 
         path_and_query: upstream_target.path_and_query(),
         content_type,
         body,
-        bearer_token: token.to_string(),
+        // Upstream /v1 calls authenticate with the configured service-
+        // account API token. The session cookie id and the OIDC tokens
+        // never leave this process.
+        bearer_token: state.api_token.expose().to_string(),
     };
 
     match state.proxy.forward(forward_request).await {
@@ -217,46 +207,28 @@ mod tests {
     use super::super::forwarder::ForwardResponse;
     use super::*;
     use crate::auth::cookie::SESSION_COOKIE_NAME;
-    use crate::auth::ops::test_support::MockAuthOps;
-    use crate::auth::token::test_support::fixture_token;
+    use crate::auth::test_support as auth_ts;
     use crate::proxy::forwarder::test_support::{ok_json_response, MockForwarder};
     use axum::http::Request;
-    use kanidm_proto::internal::UatPurpose;
     use std::sync::Arc;
-    use time::{Duration, OffsetDateTime};
     use tower::ServiceExt;
 
+    /// Session ids pre-seeded into the test AppState by
+    /// `app_state_with_forwarder`: live write window, read-only, expired.
     fn live_token() -> String {
-        let now = OffsetDateTime::now_utc();
-        fixture_token(
-            "idm_admin@example.com",
-            Some(now + Duration::hours(1)),
-            UatPurpose::ReadWrite {
-                expiry: Some(now + Duration::minutes(10)),
-            },
-        )
+        auth_ts::live_write_session_id()
     }
 
     fn readonly_token() -> String {
-        let now = OffsetDateTime::now_utc();
-        fixture_token(
-            "idm_admin@example.com",
-            Some(now + Duration::hours(1)),
-            UatPurpose::ReadOnly,
-        )
+        auth_ts::read_only_session_id()
     }
 
     fn expired_token() -> String {
-        let now = OffsetDateTime::now_utc();
-        fixture_token(
-            "idm_admin@example.com",
-            Some(now - Duration::minutes(1)),
-            UatPurpose::ReadOnly,
-        )
+        auth_ts::expired_session_id()
     }
 
     fn router(forwarder: Arc<MockForwarder>) -> Router {
-        routes().with_state(AppState::new(Arc::new(MockAuthOps::default()), forwarder))
+        routes().with_state(auth_ts::app_state_with_forwarder(forwarder))
     }
 
     fn request(method: &str, uri: &str, token: &str, body: &str) -> Request<Body> {
@@ -312,7 +284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn allowed_get_is_forwarded_with_bearer() {
+    async fn allowed_get_is_forwarded_with_api_token_bearer() {
         let token = live_token();
         let forwarder = Arc::new(MockForwarder::with_response(ok_json_response(br#"[]"#)));
 
@@ -324,8 +296,33 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let forwarded = forwarder.last_request().expect("forwarded request");
         assert_eq!(forwarded.path_and_query, "/v1/person");
-        assert_eq!(forwarded.bearer_token, token);
+        // Upstream bearer is the configured API token, never the session
+        // cookie id.
+        assert_eq!(forwarded.bearer_token, auth_ts::TEST_API_TOKEN);
+        assert_ne!(forwarded.bearer_token, token);
         assert_eq!(forwarder.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn upstream_bearer_is_independent_of_the_session_cookie_value() {
+        let forwarder = Arc::new(MockForwarder::with_response(ok_json_response(br#"[]"#)));
+        let app = router(Arc::clone(&forwarder));
+
+        for cookie_id in [live_token(), readonly_token()] {
+            let response = app
+                .clone()
+                .oneshot(request("GET", "/api/kanidm/v1/person", &cookie_id, ""))
+                .await
+                .expect("router call");
+            assert_eq!(response.status(), StatusCode::OK);
+            let forwarded = forwarder.last_request().expect("forwarded request");
+            assert_eq!(
+                forwarded.bearer_token,
+                auth_ts::TEST_API_TOKEN,
+                "cookie id {cookie_id} must not influence the upstream bearer"
+            );
+            assert_ne!(forwarded.bearer_token, cookie_id);
+        }
     }
 
     #[tokio::test]
@@ -834,7 +831,10 @@ mod tests {
             .await
             .expect("router call");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert_eq!(json_body(response).await["error"]["code"], "reauth_required");
+        assert_eq!(
+            json_body(response).await["error"]["code"],
+            "reauth_required"
+        );
         assert_eq!(forwarder.calls(), 0);
     }
 

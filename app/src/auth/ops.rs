@@ -1,101 +1,57 @@
 // app/src/auth/ops.rs
 //
-// Thin trait over the auth operations of kanidm_client so the handlers
-// are unit-testable without a live Kanidm server. The production impl
-// derives a fresh client per call: KanidmClient stores the bearer token
-// in interior mutable state, so one instance must never be shared
-// between requests.
+// Shared Kanidm client construction from the `[kanidm]` settings.
+//
+// The old password-based auth abstraction (KanidmAuthOps) lived here;
+// OIDC sign-in now goes through `auth::oidc::OidcProvider`, and the
+// `/v1` proxy/bulk paths use the configured service-account API token via
+// `proxy::forwarder`. The `kanidm_client` builder is still used by the
+// dev testcontainer provisioning modules (Wave 3), so the helper stays.
 
-use async_trait::async_trait;
-use kanidm_client::{ClientError, KanidmClient, KanidmClientBuilder};
+use std::sync::Once;
+
+use kanidm_client::{ClientError, KanidmClientBuilder};
 
 use crate::settings::kanidm::KanidmSettings;
 
-#[async_trait]
-pub trait KanidmAuthOps: Send + Sync {
-    /// Password login; returns the issued JWS session token.
-    async fn auth_password(&self, username: &str, password: &str)
-        -> Result<String, ClientError>;
-
-    /// Step-up re-authentication with the current token; returns the
-    /// refreshed token (same session id, live write window).
-    async fn reauth_password(&self, token: &str, password: &str)
-        -> Result<String, ClientError>;
-
-    /// Server-side session revocation (GET /v1/logout).
-    async fn logout(&self, token: &str) -> Result<(), ClientError>;
-
-    /// Whoami roundtrip: the caller's own entry, or None when Kanidm
-    /// rejected the session (401). Used by /api/auth/profile.
-    async fn whoami_entry(
-        &self,
-        token: &str,
-    ) -> Result<Option<kanidm_proto::v1::Entry>, ClientError>;
+/// Let a debug build talk to a dev Kanidm server whose version does not
+/// match the `kanidm_client` crate exactly.
+///
+/// `kanidm_client` compares the server's `x-kanidm-version` header with
+/// its own crate version on the first response and — in debug builds
+/// only (`#[cfg(debug_assertions)]`) calls `std::process::exit(1)` on a
+/// mismatch unless `KANIDM_DEV_YOLO=1` is set. The dev/testcontainer
+/// image is pinned to `kanidm/server:1.11.2` while the workspace uses
+/// `kanidm_client` 1.12.4, so every in-process client would kill the
+/// process on its first call. Release builds are unaffected (the check
+/// does not exist there), which is why this is gated to debug builds.
+///
+/// Dev/testcontainer-only by construction: the variable is set once,
+/// before the first client is built (`std::env::set_var` is safe in
+/// edition 2021 and happens on a single thread), and never overrides an
+/// operator-provided value.
+fn allow_dev_server_version_mismatch() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("KANIDM_DEV_YOLO").is_none() {
+            std::env::set_var("KANIDM_DEV_YOLO", "1");
+        }
+    });
 }
 
-/// Production implementation over kanidm_client.
-pub struct KanidmClientAuthOps {
-    builder: KanidmClientBuilder,
-}
-
-impl KanidmClientAuthOps {
-    pub fn new(builder: KanidmClientBuilder) -> Self {
-        Self { builder }
-    }
-
-    async fn client_with_token(&self, token: &str) -> Result<KanidmClient, ClientError> {
-        let client = self.builder.clone().build()?;
-        client.set_token(token.to_string()).await;
-        Ok(client)
-    }
-}
-
-#[async_trait]
-impl KanidmAuthOps for KanidmClientAuthOps {
-    async fn auth_password(
-        &self,
-        username: &str,
-        password: &str,
-    ) -> Result<String, ClientError> {
-        let client = self.builder.clone().build()?;
-        client.auth_simple_password(username, password).await?;
-        client
-            .get_token()
-            .await
-            .ok_or(ClientError::EmptyResponse)
-    }
-
-    async fn reauth_password(
-        &self,
-        token: &str,
-        password: &str,
-    ) -> Result<String, ClientError> {
-        let client = self.client_with_token(token).await?;
-        client.reauth_simple_password(password).await?;
-        client
-            .get_token()
-            .await
-            .ok_or(ClientError::EmptyResponse)
-    }
-
-    async fn logout(&self, token: &str) -> Result<(), ClientError> {
-        let client = self.client_with_token(token).await?;
-        client.logout().await
-    }
-
-    async fn whoami_entry(
-        &self,
-        token: &str,
-    ) -> Result<Option<kanidm_proto::v1::Entry>, ClientError> {
-        let client = self.client_with_token(token).await?;
-        client.whoami().await
-    }
-}
-
-/// Build the startup client builder from the `[kanidm]` settings.
+/// Build a `kanidm_client` builder from the `[kanidm]` settings: the
+/// configured URL plus the CA file / `verify_ca` options.
+///
+/// Every in-process `kanidm_client` use (dev testcontainer provisioning,
+/// smokes, Docker-gated tests) goes through here, so this is also where
+/// the debug-only `KANIDM_DEV_YOLO` guard is applied.
 pub fn client_builder_from_settings(
     settings: &KanidmSettings,
 ) -> Result<KanidmClientBuilder, ClientError> {
+    allow_dev_server_version_mismatch();
     let builder = KanidmClientBuilder::new().address(settings.url.clone());
 
     let builder = match settings.ca_path.as_deref() {
@@ -108,96 +64,32 @@ pub fn client_builder_from_settings(
     Ok(builder.danger_accept_invalid_certs(!settings.verify_ca))
 }
 
-/// Mock used by the handler tests (5.1). Configurable outcomes with
-/// fixture tokens produced by token::test_support.
 #[cfg(test)]
-pub(crate) mod test_support {
+mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    #[derive(Debug, Clone, Copy, Default, PartialEq)]
-    pub(crate) enum MockOutcome {
-        #[default]
-        Success,
-        Denied,
-        Unreachable,
+    #[test]
+    fn dev_server_version_mismatch_guard_is_idempotent() {
+        allow_dev_server_version_mismatch();
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            std::env::var("KANIDM_DEV_YOLO").as_deref(),
+            Ok("1"),
+            "debug builds must allow a dev server version mismatch"
+        );
+        // A second call must be a no-op (std::sync::Once) and never
+        // panic, even when the variable is already set.
+        allow_dev_server_version_mismatch();
     }
 
-    #[derive(Debug, Clone)]
-    pub(crate) enum MockWhoami {
-        /// Return this entry from whoami.
-        Entry(kanidm_proto::v1::Entry),
-        /// Kanidm said 401 -> Ok(None).
-        Unauthenticated,
-        /// Transport/server failure.
-        Unreachable,
-    }
-
-    #[derive(Default)]
-    pub(crate) struct MockAuthOps {
-        pub login_token: Mutex<Option<String>>,
-        pub reauth_token: Mutex<Option<String>>,
-        pub login_outcome: Mutex<MockOutcome>,
-        pub reauth_outcome: Mutex<MockOutcome>,
-        /// None = Unauthenticated (the default behavior).
-        pub whoami: Mutex<Option<MockWhoami>>,
-    }
-
-    #[async_trait]
-    impl KanidmAuthOps for MockAuthOps {
-        async fn auth_password(
-            &self,
-            _username: &str,
-            _password: &str,
-        ) -> Result<String, ClientError> {
-            match *self.login_outcome.lock().expect("login outcome lock") {
-                MockOutcome::Success => self
-                    .login_token
-                    .lock()
-                    .expect("login token lock")
-                    .clone()
-                    .ok_or(ClientError::EmptyResponse),
-                MockOutcome::Denied => Err(ClientError::AuthenticationFailed),
-                MockOutcome::Unreachable => Err(ClientError::SystemError),
-            }
-        }
-
-        async fn reauth_password(
-            &self,
-            _token: &str,
-            _password: &str,
-        ) -> Result<String, ClientError> {
-            match *self.reauth_outcome.lock().expect("reauth outcome lock") {
-                MockOutcome::Success => self
-                    .reauth_token
-                    .lock()
-                    .expect("reauth token lock")
-                    .clone()
-                    .ok_or(ClientError::EmptyResponse),
-                MockOutcome::Denied => Err(ClientError::AuthenticationFailed),
-                MockOutcome::Unreachable => Err(ClientError::SystemError),
-            }
-        }
-
-        async fn logout(&self, _token: &str) -> Result<(), ClientError> {
-            Ok(())
-        }
-
-        async fn whoami_entry(
-            &self,
-            _token: &str,
-        ) -> Result<Option<kanidm_proto::v1::Entry>, ClientError> {
-            match self
-                .whoami
-                .lock()
-                .expect("whoami lock")
-                .clone()
-                .unwrap_or(MockWhoami::Unauthenticated)
-            {
-                MockWhoami::Entry(entry) => Ok(Some(entry)),
-                MockWhoami::Unauthenticated => Ok(None),
-                MockWhoami::Unreachable => Err(ClientError::SystemError),
-            }
-        }
+    #[test]
+    fn client_builder_honors_the_settings() {
+        let settings = KanidmSettings {
+            url: "https://kanidm.invalid".to_string(),
+            ca_path: None,
+            verify_ca: true,
+            api_token: Default::default(),
+        };
+        assert!(client_builder_from_settings(&settings).is_ok());
     }
 }

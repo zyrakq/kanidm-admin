@@ -6,12 +6,18 @@ import { ThemeController } from '@/features/theme';
 import { customizationService } from '@/features/customization';
 import { authService } from '../services/auth.service';
 import { firstVisiblePath } from '@/shared/access/section-access';
-import { ApiError } from '@/shared/services/http-client';
 import type { User } from '../types/auth.types';
 import logoLight from '@/assets/logo-light.svg';
 import logoDark from '@/assets/logo-dark.svg';
 import '@/shared/components/ui-button';
 import { loginFormStyles } from './login-form.styles';
+
+// Sign-in is a full browser navigation to the backend OIDC entry point;
+// the backend sets the session cookie and redirects back to `return_to`.
+// Failures arrive as `?login_error=<code>` on this page.
+
+/** Query parameter the backend uses to report a failed sign-in. */
+const LOGIN_ERROR_PARAM = 'login_error';
 
 @customElement('login-form')
 @localized()
@@ -20,10 +26,7 @@ export class LoginForm extends LitElement {
 
   @state() private isAuthenticated = false;
   @state() private user: User | null = null;
-  @state() private loading = false;
   @state() private error: string | null = null;
-  @state() private username = '';
-  @state() private password = '';
 
   async connectedCallback() {
     super.connectedCallback();
@@ -35,6 +38,7 @@ export class LoginForm extends LitElement {
     window.addEventListener('customization-changed', () =>
       this.requestUpdate()
     );
+    this.error = this.takeLoginError();
     await customizationService.init();
     await authService.init();
     this.syncState();
@@ -46,54 +50,45 @@ export class LoginForm extends LitElement {
     this.user = state.user;
   }
 
-  private handleUsernameInput(e: Event): void {
-    this.username = (e.target as HTMLInputElement).value;
+  /**
+   * Read `login_error` from the URL, localize it and scrub it from the
+   * address bar so a refresh (or a shared link) does not replay it.
+   */
+  private takeLoginError(): string | null {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get(LOGIN_ERROR_PARAM);
+    if (code === null) {
+      return null;
+    }
+    params.delete(LOGIN_ERROR_PARAM);
+    const query = params.toString();
+    window.history.replaceState(
+      window.history.state,
+      '',
+      `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`
+    );
+    return this.describeLoginError(code);
   }
 
-  private handlePasswordInput(e: Event): void {
-    this.password = (e.target as HTMLInputElement).value;
-  }
-
-  private async handleSubmit(e: Event): Promise<void> {
-    e.preventDefault();
-    if (this.loading) {
-      return;
-    }
-
-    if (!this.username.trim() || !this.password) {
-      this.error = msg('Please fill in all fields.');
-      return;
-    }
-
-    this.loading = true;
-    this.error = null;
-
-    try {
-      await authService.signIn(this.username.trim(), this.password);
-      const target = firstVisiblePath(authService.getGroups());
-      window.location.assign(target ?? '/admin/no-access');
-    } catch (error) {
-      this.error = this.describeError(error);
-    } finally {
-      this.loading = false;
+  // Localize by error code; the backend never sends user-facing prose.
+  private describeLoginError(code: string): string {
+    switch (code) {
+      case 'not_admin':
+        return msg(
+          'Your Kanidm account is not a member of a required admin group.'
+        );
+      case 'access_denied':
+      case 'state_expired':
+      case 'auth_failed':
+      default:
+        return msg('Sign in failed. Please try again.');
     }
   }
 
-  // Localize by error code; the backend message is an English fallback.
-  private describeError(error: unknown): string {
-    if (error instanceof ApiError) {
-      switch (error.code) {
-        case 'invalid_credentials':
-          return msg('Invalid username or password.');
-        case 'kanidm_unreachable':
-          return msg(
-            'Cannot reach the Kanidm server. Check your connection and try again.'
-          );
-        default:
-          return msg('Sign in failed. Please try again.');
-      }
-    }
-    return msg('Sign in failed. Please try again.');
+  private handleSignIn(): void {
+    // Full navigation: the backend starts the OIDC flow and sets the
+    // session cookie before redirecting back.
+    window.location.assign(authService.loginUrl());
   }
 
   render() {
@@ -133,50 +128,18 @@ export class LoginForm extends LitElement {
                 </div>
               `
             : html`
-                <form class="form" @submit=${this.handleSubmit}>
-                  <div class="field">
-                    <label class="label" for="login-username"
-                      >${msg('Username')}</label
-                    >
-                    <input
-                      id="login-username"
-                      class="input"
-                      type="text"
-                      autocomplete="username"
-                      .value=${this.username}
-                      @input=${this.handleUsernameInput}
-                      ?disabled=${this.loading}
-                      required
-                    />
-                  </div>
-                  <div class="field">
-                    <label class="label" for="login-password"
-                      >${msg('Password')}</label
-                    >
-                    <input
-                      id="login-password"
-                      class="input"
-                      type="password"
-                      autocomplete="current-password"
-                      .value=${this.password}
-                      @input=${this.handlePasswordInput}
-                      ?disabled=${this.loading}
-                      required
-                    />
-                  </div>
-                  ${this.error
-                    ? html`<p class="error" role="alert">${this.error}</p>`
-                    : nothing}
-                  <button type="submit" hidden></button>
+                <div class="actions">
                   <ui-button
                     variant="primary"
-                    type="submit"
                     block
-                    ?loading=${this.loading}
+                    @click=${this.handleSignIn}
                   >
-                    ${this.loading ? msg('Signing in...') : msg('Sign In')}
+                    ${msg('Sign in with Kanidm')}
                   </ui-button>
-                </form>
+                </div>
+                ${this.error
+                  ? html`<p class="error" role="alert">${this.error}</p>`
+                  : nothing}
               `}
         </div>
       </div>

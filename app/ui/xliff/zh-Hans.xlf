@@ -14,10 +14,6 @@
   <source>Go to Dashboard</source>
   <target>前往控制面板</target>
 </trans-unit>
-<trans-unit id="s5e94738a2eeb8943">
-  <source>Sign In</source>
-  <target>登录</target>
-</trans-unit>
 <trans-unit id="s424c654650973289">
   <source>Change language</source>
   <target>更改语言</target>
@@ -50,10 +46,6 @@
   <source>Close notification</source>
   <target>关闭通知</target>
 </trans-unit>
-<trans-unit id="s03f42eea72154959">
-  <source>Username</source>
-  <target>用户名</target>
-</trans-unit>
 <trans-unit id="sea6ff86442041be6">
   <source>Signing out...</source>
   <target>正在退出...</target>
@@ -78,18 +70,6 @@
   <source>Kanidm GitHub</source>
   <target>Kanidm GitHub</target>
 </trans-unit>
-<trans-unit id="s82f8493b0823a619">
-  <source>Please fill in all fields.</source>
-  <target>请填写所有字段。</target>
-</trans-unit>
-<trans-unit id="s91e6aa07b4049238">
-  <source>Invalid username or password.</source>
-  <target>用户名或密码错误。</target>
-</trans-unit>
-<trans-unit id="s20e2103dce14e0b0">
-  <source>Cannot reach the Kanidm server. Check your connection and try again.</source>
-  <target>无法连接到 Kanidm 服务器。请检查网络连接后重试。</target>
-</trans-unit>
 <trans-unit id="sf249dcf6c6b6f8ed">
   <source>Sign in failed. Please try again.</source>
   <target>登录失败。请重试。</target>
@@ -98,17 +78,9 @@
   <source>Password</source>
   <target>密码</target>
 </trans-unit>
-<trans-unit id="sd4834a205d67ccdf">
-  <source>Signing in...</source>
-  <target>正在登录...</target>
-</trans-unit>
 <trans-unit id="s5df3d186616238c8">
   <source>Elevated access required</source>
   <target>需要提升权限</target>
-</trans-unit>
-<trans-unit id="s5b3391e7ee5bc58a">
-  <source>This operation requires elevated privileges. Enter your password to continue.</source>
-  <target>此操作需要提升的权限。请输入密码以继续。</target>
 </trans-unit>
 <trans-unit id="s2ceb11be2290bb1b">
   <source>Cancel</source>
@@ -2816,6 +2788,30 @@
 <trans-unit id="seee2a560fd00f215">
   <source>Managing the design requires an authenticated session with write privileges; you may be asked to re-authenticate before each change. After you finish customizing, disable the page in the configuration ([customization] page.enabled).</source>
   <target>管理设计需要具有写入权限的已认证会话；每次更改前可能会要求重新认证。完成自定义后，请在配置中禁用该页面（[customization] page.enabled）。</target>
+</trans-unit>
+<trans-unit id="s6324634d412ec2e9">
+  <source>Sign in with Kanidm</source>
+  <target>使用 Kanidm 登录</target>
+</trans-unit>
+<trans-unit id="s7432d451a5c95cb0">
+  <source>Re-authentication finished. This window can be closed.</source>
+  <target>重新验证已完成。可以关闭此窗口。</target>
+</trans-unit>
+<trans-unit id="s0d58f053f53970b7">
+  <source>This operation requires a recent sign-in. Kanidm will ask you to re-authenticate in a separate window before the change is applied.</source>
+  <target>此操作需要最近一次登录。Kanidm 会在单独的窗口中要求您重新验证，然后才会应用更改。</target>
+</trans-unit>
+<trans-unit id="sa6df5d993dab7310">
+  <source>Re-authenticate with Kanidm</source>
+  <target>使用 Kanidm 重新验证</target>
+</trans-unit>
+<trans-unit id="sf33c683000dcd216">
+  <source>Your Kanidm account is not a member of a required admin group.</source>
+  <target>您的 Kanidm 账户不属于所需的管理员组。</target>
+</trans-unit>
+<trans-unit id="sad6d97fa9d9e8515">
+  <source>Re-authentication failed. Please try again.</source>
+  <target>重新验证失败。请重试。</target>
 </trans-unit>
 </body>
 </file>

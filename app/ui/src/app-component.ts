@@ -20,6 +20,7 @@ import '@/pages/welcome-page';
 import '@/pages/admin-overview-page';
 import '@/pages/no-access-page';
 import '@/features/auth/components/reauth-modal';
+import '@/features/auth/components/reauth-complete';
 import '@/features/notifications/components/toast-container';
 import '@/features/persons/components/person-list-page';
 import '@/features/persons/components/person-detail-page';
@@ -184,6 +185,13 @@ export class AppComponent extends LitElement {
       path: '/admin/no-access',
       render: () => html`<no-access-page></no-access-page>`,
       enter: async () => this.guardAdmin(),
+    },
+    {
+      // Landing page for the OIDC step-up popup: public, no auth guard.
+      // It postMessages the outcome to the opener and closes (or, without
+      // an opener, redirects to the welcome page).
+      path: '/reauth-complete',
+      render: () => html`<reauth-complete></reauth-complete>`,
     },
     // Section routes are appended here by batches 3-8, each following:
     //   {

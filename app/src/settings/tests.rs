@@ -29,6 +29,12 @@ fn settings_from_layers(
                 .prefix_separator("_")
                 .separator("__")
                 .try_parsing(true)
+                // Mirror the production loader's list handling: comma-separated
+                // values for the two list-valued `[oidc]` keys only, scalars
+                // stay scalars.
+                .list_separator(",")
+                .with_list_parse_key("oidc.admin_groups")
+                .with_list_parse_key("oidc.scopes")
                 .source(Some(vars)),
         );
     }
@@ -189,10 +195,7 @@ fn env_var_overrides_serve_from() {
 
 #[test]
 fn env_var_overrides_watch() {
-    let env = HashMap::from([(
-        "APP_FRONTEND__WATCH".to_string(),
-        "false".to_string(),
-    )]);
+    let env = HashMap::from([("APP_FRONTEND__WATCH".to_string(), "false".to_string())]);
     let s = settings_from_layers(BASE_TOML, DEV_TOML, Some(env)).expect("should deserialize");
     assert!(
         !s.frontend.watch,
@@ -232,7 +235,8 @@ fn public_dir_set_resolves_to_literal_path() {
     "#};
     let s = settings_from_toml(BASE_TOML, overlay).expect("should deserialize");
     assert_eq!(
-        s.frontend.resolve_public_dir(std::path::Path::new("/tmp/manifest")),
+        s.frontend
+            .resolve_public_dir(std::path::Path::new("/tmp/manifest")),
         std::path::PathBuf::from("/srv/static"),
         "set public_dir should resolve to the literal path"
     );
@@ -275,10 +279,7 @@ fn env_var_overrides_kanidm_url() {
 
 #[test]
 fn env_var_disables_verify_ca() {
-    let env = HashMap::from([(
-        "APP_KANIDM__VERIFY_CA".to_string(),
-        "false".to_string(),
-    )]);
+    let env = HashMap::from([("APP_KANIDM__VERIFY_CA".to_string(), "false".to_string())]);
     let s = settings_from_layers(BASE_TOML, "", Some(env)).expect("should deserialize");
     assert!(
         !s.kanidm.verify_ca,
@@ -397,6 +398,78 @@ fn env_var_enables_sender_through_snake_alias() {
     );
 }
 
+#[test]
+fn env_var_overrides_oidc_lists_with_comma_separated_values() {
+    let env = HashMap::from([
+        (
+            "APP_OIDC__ADMIN_GROUPS".to_string(),
+            "idm_admins,ops_admins".to_string(),
+        ),
+        (
+            "APP_OIDC__SCOPES".to_string(),
+            "profile,openid,groups_name".to_string(),
+        ),
+    ]);
+    let s = settings_from_layers(BASE_TOML, "", Some(env)).expect("should deserialize");
+    assert_eq!(
+        s.oidc.admin_groups,
+        vec!["idm_admins".to_string(), "ops_admins".to_string()],
+        "APP_OIDC__ADMIN_GROUPS must deserialize as a comma-separated list"
+    );
+    assert_eq!(
+        s.oidc.scopes,
+        vec![
+            "profile".to_string(),
+            "openid".to_string(),
+            "groups_name".to_string()
+        ],
+        "APP_OIDC__SCOPES must deserialize as a comma-separated list in order"
+    );
+    // A scalar env override still works alongside the list keys.
+    let s = settings_from_layers(
+        BASE_TOML,
+        "",
+        Some(HashMap::from([(
+            "APP_OIDC__CLIENT_ID".to_string(),
+            "kanidm-admin".to_string(),
+        )])),
+    )
+    .expect("should deserialize");
+    assert_eq!(s.oidc.client_id, "kanidm-admin");
+}
+
+#[test]
+fn whole_settings_debug_redacts_api_token_and_client_secret() {
+    let overlay = indoc! {r#"
+        [kanidm]
+        api_token = "kanidm-api-token-top-secret"
+
+        [oidc]
+        client_id = "kanidm-admin"
+        client_secret = "oidc-client-secret-top-secret"
+        redirect_uri = "http://localhost:4000/api/auth/oidc/callback"
+    "#};
+    let s = settings_from_toml(BASE_TOML, overlay).expect("should deserialize");
+    assert_eq!(s.kanidm.api_token.expose(), "kanidm-api-token-top-secret");
+    assert_eq!(
+        s.oidc.client_secret.expose(),
+        "oidc-client-secret-top-secret"
+    );
+    let rendered = format!("{s:?}");
+    assert!(
+        !rendered.contains("kanidm-api-token-top-secret"),
+        "whole-Settings Debug leaked the API token: {rendered}"
+    );
+    assert!(
+        !rendered.contains("oidc-client-secret-top-secret"),
+        "whole-Settings Debug leaked the OIDC client secret: {rendered}"
+    );
+    assert!(
+        rendered.contains("***"),
+        "expected redaction marker: {rendered}"
+    );
+}
+
 #[cfg(feature = "testcontainer")]
 #[test]
 fn env_var_overrides_mailpit_ui_port() {
@@ -414,10 +487,7 @@ fn env_var_overrides_mailpit_ui_port() {
 #[cfg(feature = "testcontainer")]
 #[test]
 fn env_var_overrides_mode() {
-    let env = HashMap::from([(
-        "APP_TESTCONTAINER__MODE".to_string(),
-        "host".to_string(),
-    )]);
+    let env = HashMap::from([("APP_TESTCONTAINER__MODE".to_string(), "host".to_string())]);
     let s = settings_from_layers(BASE_TOML, DEV_TOML, Some(env)).expect("should deserialize");
     assert_eq!(
         s.testcontainer.mode, "host",
@@ -433,11 +503,13 @@ fn customization_defaults_when_section_absent() {
     let s = settings_from_toml(BASE_TOML, "").expect("should deserialize");
     assert_eq!(s.customization.dir, "", "dir should default to empty");
     assert_eq!(
-        s.customization.max_size_bytes, 512 * 1024,
+        s.customization.max_size_bytes,
+        512 * 1024,
         "max_size_bytes should default to 512 KiB"
     );
     assert_eq!(
-        s.customization.effective_dir(std::path::Path::new("/tmp/manifest")),
+        s.customization
+            .effective_dir(std::path::Path::new("/tmp/manifest")),
         std::path::PathBuf::from("/tmp/manifest/customization"),
         "empty dir should resolve to <manifest>/customization"
     );
@@ -459,7 +531,8 @@ fn customization_overlay_parses() {
     assert_eq!(s.customization.dir, "/srv/customization");
     assert_eq!(s.customization.max_size_bytes, 1048576);
     assert_eq!(
-        s.customization.effective_dir(std::path::Path::new("/tmp/manifest")),
+        s.customization
+            .effective_dir(std::path::Path::new("/tmp/manifest")),
         std::path::PathBuf::from("/srv/customization"),
         "set dir should resolve to the literal path"
     );
@@ -474,7 +547,8 @@ fn env_var_overrides_customization_dir() {
     )]);
     let s = settings_from_layers(BASE_TOML, "", Some(env)).expect("should deserialize");
     assert_eq!(
-        s.customization.effective_dir(std::path::Path::new("/tmp/manifest")),
+        s.customization
+            .effective_dir(std::path::Path::new("/tmp/manifest")),
         std::path::PathBuf::from("/var/lib/customization"),
         "APP_CUSTOMIZATION__DIR should override the default dir"
     );
@@ -484,8 +558,14 @@ fn env_var_overrides_customization_dir() {
 #[test]
 fn customization_theme_defaults_when_absent() {
     let s = settings_from_toml(BASE_TOML, "").expect("should deserialize");
-    assert_eq!(s.customization.theme.light, "", "theme.light should default to empty");
-    assert_eq!(s.customization.theme.dark, "", "theme.dark should default to empty");
+    assert_eq!(
+        s.customization.theme.light, "",
+        "theme.light should default to empty"
+    );
+    assert_eq!(
+        s.customization.theme.dark, "",
+        "theme.dark should default to empty"
+    );
 }
 
 #[cfg(feature = "customization")]

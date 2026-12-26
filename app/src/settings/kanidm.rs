@@ -7,6 +7,8 @@
 use serde::Deserialize;
 use url::Url;
 
+use super::secret::SecretString;
+
 // Clone: testcontainer::start returns an owned copy of these
 // settings in the disabled (non-container) path.
 #[derive(Debug, Clone, Deserialize)]
@@ -31,6 +33,13 @@ pub struct KanidmSettings {
     /// disables both chain and hostname verification in every HTTP client.
     #[serde(default = "default_verify_ca")]
     pub verify_ca: bool,
+    /// Kanidm API token of the dedicated service account the app uses
+    /// for `/v1` REST calls (the OAuth2 access token is not accepted by
+    /// `/v1`). Secret: redacted in `Debug`, never logged or echoed;
+    /// env override `APP_KANIDM__API_TOKEN`. Required non-empty when the
+    /// app builds its auth state (validated at startup).
+    #[serde(default)]
+    pub api_token: SecretString,
 }
 
 impl KanidmSettings {
@@ -70,6 +79,7 @@ mod tests {
             url: url.to_string(),
             ca_path: None,
             verify_ca: true,
+            api_token: SecretString::default(),
         }
     }
 
@@ -119,5 +129,20 @@ mod tests {
                 "value {value:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn api_token_defaults_to_empty() {
+        assert!(settings("https://idm.example.com").api_token.is_empty());
+    }
+
+    #[test]
+    fn debug_redacts_the_api_token() {
+        let mut kanidm = settings("https://idm.example.com");
+        kanidm.api_token = SecretString::from("kanidm-api-token-value");
+        let rendered = format!("{kanidm:?}");
+        assert!(rendered.contains("https://idm.example.com"));
+        assert!(rendered.contains("***"));
+        assert!(!rendered.contains("kanidm-api-token-value"), "{rendered}");
     }
 }

@@ -8,6 +8,54 @@ public_dir = ""
 
 [kanidm]
 url = "https://localhost:8443"
+# Kanidm API token of the dedicated service account the app uses for
+# `/v1` REST calls (the OIDC access token is not accepted by `/v1`).
+# Secret: redacted in debug output, never logged or echoed. Env
+# override: APP_KANIDM__API_TOKEN. Required non-empty at startup; the
+# dev testcontainer provisioning fills it in at runtime.
+api_token = ""
+
+[oidc]
+# Kanidm OIDC sign-in: Authorization Code + PKCE (S256) against a
+# confidential OAuth2 client. Required at startup (validated by
+# `OidcSettings::validate`); the dev testcontainer provisioning fills
+# client_id / client_secret / redirect_uri in at runtime.
+# Env overrides: APP_OIDC__CLIENT_ID, APP_OIDC__CLIENT_SECRET,
+# APP_OIDC__REDIRECT_URI, APP_OIDC__WRITE_WINDOW_SECS,
+# APP_OIDC__SESSION_MAX_AGE_SECS. The list-valued keys
+# APP_OIDC__ADMIN_GROUPS and APP_OIDC__SCOPES take comma-separated
+# values, e.g. APP_OIDC__ADMIN_GROUPS=idm_admins,ops_admins and
+# APP_OIDC__SCOPES=openid,profile,groups_name.
+client_id = ""
+# Client secret for the confidential OAuth2 client (HTTP Basic at the
+# token endpoint). Secret: redacted in debug output.
+client_secret = ""
+# Absolute callback URL registered with the OAuth2 client: https, or
+# http on a loopback host for development; no fragment; the path must
+# be exactly /api/auth/oidc/callback.
+redirect_uri = ""
+# Kanidm groups whose members may sign in. Non-empty; membership is
+# checked from the ID token `groups` claim at login and at every
+# token refresh. Entries are bare group names, matched
+# case-insensitively (a realm-suffixed claim value is accepted only
+# when its realm matches the realm part of preferred_username).
+# Env override: APP_OIDC__ADMIN_GROUPS (comma-separated values, e.g.
+# idm_admins,ops_admins).
+admin_groups = ["idm_admins"]
+# Scopes requested at the authorization endpoint; must contain
+# "openid" and "groups_name" ("profile" supplies preferred_username
+# and name, which sign-in requires). Env override: APP_OIDC__SCOPES
+# (comma-separated values, e.g. openid,profile,groups_name).
+scopes = ["openid", "profile", "groups_name"]
+# Recent-authentication window for writes, in seconds (1..=3600): a
+# write is allowed while `min(auth_time, now) + write_window_secs` is
+# in the future (a future auth_time due to clock skew is clamped to
+# now; a missing auth_time means no write window). Writes past the
+# window trigger a prompt=login step-up.
+write_window_secs = 600
+# Absolute session lifetime in seconds (>= write_window_secs,
+# <= 604800), independent of ID token refreshes.
+session_max_age_secs = 43200
 
 [testcontainer]
 mode = "auto"

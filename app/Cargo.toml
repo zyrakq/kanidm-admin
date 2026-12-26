@@ -32,6 +32,9 @@ rcgen = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 url = { workspace = true }
+compact_jwt = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
 # XML parsing for the SVG sanitizer (customization uploads). Pinned to
 # the current stable release; checked clean against OSV.dev.
 roxmltree = "0.21.3"

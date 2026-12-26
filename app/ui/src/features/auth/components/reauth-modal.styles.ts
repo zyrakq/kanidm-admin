@@ -84,51 +84,6 @@ export const reauthModalStyles = css`
     transition: color 0.2s ease;
   }
 
-  .form {
-    display: flex;
-    flex-direction: column;
-    gap: 1rem;
-  }
-
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 0.375rem;
-  }
-
-  .label {
-    font-size: 0.875rem;
-    font-weight: 500;
-    color: var(--theme-color-text-secondary);
-    transition: color 0.2s ease;
-  }
-
-  .input {
-    padding: 0.625rem 0.875rem;
-    font-size: 0.9375rem;
-    border: 1px solid var(--theme-color-border);
-    border-radius: var(--theme-radius-md);
-    background: var(--theme-color-surface-sunken);
-    color: var(--theme-color-text-primary);
-    font-family: inherit;
-    transition:
-      border-color 0.2s ease,
-      background-color 0.2s ease;
-  }
-
-  .input:focus {
-    outline: none;
-    border-color: var(--theme-color-primary);
-    box-shadow: var(--theme-focus-ring);
-  }
-
-  .error {
-    margin: 0;
-    font-size: 0.875rem;
-    color: var(--theme-color-error);
-    transition: color 0.2s ease;
-  }
-
   .actions {
     display: flex;
     justify-content: flex-end;

@@ -52,21 +52,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _frontend_handle = frontend::start(&settings.frontend, &manifest_dir)?;
 
     #[cfg(feature = "testcontainer")]
-    let (kanidm_settings, _testcontainers_handle) = {
+    let (kanidm_settings, oidc_settings, _testcontainers_handle) = {
         // Container mode turns on only when the [testcontainer]
         // enabled master switch is set (see testcontainer::start);
-        // otherwise the configured [kanidm] settings pass through
-        // unchanged.
+        // otherwise the configured [kanidm] and [oidc] settings pass
+        // through unchanged. In container mode the dev chain provisions
+        // the OAuth2 client secret and the service-account API token
+        // into the effective settings.
         testcontainer::start(&settings).await?
     };
-    // Without the feature the configured [kanidm] settings always
-    // pass through unchanged.
+    // Without the feature the configured [kanidm] and [oidc] settings
+    // always pass through unchanged.
     #[cfg(not(feature = "testcontainer"))]
-    let kanidm_settings = settings.kanidm.clone();
+    let (kanidm_settings, oidc_settings) = (settings.kanidm.clone(), settings.oidc.clone());
 
     // KA-16: fail fast on a malformed or plain-http Kanidm URL before any
-    // HTTP client is built. The password and bearer token are sent to this
-    // origin, so cleartext http would expose them.
+    // HTTP client is built. The API token is sent to this origin, so
+    // cleartext http would expose it.
     kanidm_settings
         .validated_url()
         .map_err(|message| -> Box<dyn std::error::Error + Send + Sync> { message.into() })?;
@@ -76,16 +78,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
     }
 
-    let state = auth::app_state_from_settings(&kanidm_settings)?;
+    // Validate [oidc] + [kanidm] api_token and build the OIDC client,
+    // session store and proxy forwarder (no network calls at startup;
+    // OIDC discovery/JWKS are fetched lazily). A broken configuration
+    // fails here with a message naming the offending key.
+    let state = auth::app_state_from_settings(&kanidm_settings, &oidc_settings)?;
+    let sessions = state.sessions.clone();
     let status_probe = status::probe_from_settings(&kanidm_settings)?;
 
     #[cfg(feature = "customization")]
-    let customization_state = std::sync::Arc::new(customization::CustomizationStore::new(
-        settings.customization.effective_dir(&manifest_dir),
-        settings.customization.max_size_bytes,
-        settings.customization.theme.light.clone(),
-        settings.customization.theme.dark.clone(),
-    ));
+    let customization_state = customization::CustomizationState::new(
+        std::sync::Arc::new(customization::CustomizationStore::new(
+            settings.customization.effective_dir(&manifest_dir),
+            settings.customization.max_size_bytes,
+            settings.customization.theme.light.clone(),
+            settings.customization.theme.dark.clone(),
+        )),
+        state.clone(),
+    );
 
     #[cfg(feature = "customization")]
     let customization_page = settings.customization.page.enabled;
@@ -94,7 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // The status API contract keeps the field in every feature
     // combination; without the subsystem it is simply false.
-    let status_state = status::StatusAppState::new(status_probe, customization_page);
+    let status_state = status::StatusAppState::new(status_probe, customization_page, sessions);
 
     let listener = TcpListener::bind(&settings.server.address).await?;
 
@@ -132,9 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Duration::from_secs(60),
         ))
         .layer(tower::limit::ConcurrencyLimitLayer::new(256))
-        .layer(axum::middleware::from_fn(
-            security::security_middleware,
-        ));
+        .layer(axum::middleware::from_fn(security::security_middleware));
 
     info!("Server running at http://{}", settings.server.address);
     info!("Kanidm at {}", kanidm_settings.url);
@@ -143,6 +151,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(feature = "testcontainer")]
     if let Some(url) = _testcontainers_handle.mailpit_url() {
         info!("Mailpit at {url}");
+    }
+    // Dev sign-in hint: with the dev container chain the app has no
+    // password form — sign-in goes through the dev Kanidm's own login
+    // page with the account credentials recovered at startup (logged at
+    // debug level, never at info).
+    #[cfg(feature = "testcontainer")]
+    if let Some(kanidm_url) = _testcontainers_handle.dev_kanidm_url() {
+        info!(
+            "Dev sign-in: open http://localhost:4000, click \"Sign in with Kanidm\", and log in at {kanidm_url} as idm_admin (the recovered password is logged at debug level: RUST_LOG=debug). Admin groups: {:?}",
+            oidc_settings.admin_groups
+        );
     }
 
     // KA-21: the process serves plain HTTP; a non-loopback bind exposes

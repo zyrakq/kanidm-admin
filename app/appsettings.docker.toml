@@ -26,3 +26,15 @@ enabled = true
 # production overlay keep page.enabled = false.
 [customization.page]
 enabled = true
+
+# The browser signs in through the app published on host port 4000, so
+# the OIDC callback is the same loopback URL as in the host dev chain;
+# the dev chain provisions the OAuth2 client with exactly this redirect
+# URI and fills client_id / client_secret in at runtime.
+[oidc]
+redirect_uri = "http://localhost:4000/api/auth/oidc/callback"
+# Max write window (1..=3600) for the built-in dev account: the recovered
+# idm_admin password is a generated credential, whose Kanidm session
+# cannot re-authenticate for the prompt=login step-up. Production keeps
+# the base default (600) and real user accounts for full step-up.
+write_window_secs = 3600

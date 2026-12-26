@@ -14,7 +14,8 @@
 //
 // The response carries `kanidmUrl` — the effective Kanidm base URL as
 // resolved at startup (container mode rewrites the configured value) —
-// ONLY when the request presents a valid, active session cookie. The
+// ONLY when the request presents a session cookie whose id resolves to a
+// valid, active server-side session (store lookup; no Kanidm call). The
 // signed-in UI needs it to build credential-reset links (the proxy does
 // not forward generic /ui/* pages, so those links must point at the
 // Kanidm server origin directly), but the endpoint is unauthenticated, so
@@ -32,10 +33,9 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap};
 use axum::Json;
 use serde::Serialize;
-use time::OffsetDateTime;
 
 use crate::auth::cookie::extract_session_token;
-use crate::auth::token::{decode_user_auth_token, is_active};
+use crate::auth::session::{now_unix, SessionStore};
 use crate::settings::kanidm::KanidmSettings;
 
 /// Total ping timeout. /api/status must answer in ~3s even when Kanidm
@@ -90,7 +90,11 @@ pub fn parse_version(value: &str) -> Option<Version> {
     if parts.next().is_some() {
         return None;
     }
-    Some(Version { major, minor, patch })
+    Some(Version {
+        major,
+        minor,
+        patch,
+    })
 }
 
 /// Half-width of the advertised compatibility band, in Kanidm minor
@@ -132,7 +136,10 @@ pub fn version_state(client: &Version, server: &Version) -> StatusState {
 pub fn supported_range(client: &Version) -> String {
     let min_minor = client.minor.saturating_sub(SUPPORTED_MINOR_SPAN);
     let max_minor = client.minor + SUPPORTED_MINOR_SPAN;
-    format!("{}.{} – {}.{}", client.major, min_minor, client.major, max_minor)
+    format!(
+        "{}.{} – {}.{}",
+        client.major, min_minor, client.major, max_minor
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +194,7 @@ pub struct ProbeOutcome {
 }
 
 /// Probe abstraction so the handler is unit-testable without a live
-/// Kanidm server (same pattern as auth::ops::KanidmAuthOps).
+/// Kanidm server (kept as a trait so the handler is unit-testable).
 #[async_trait]
 pub trait KanidmStatusProbe: Send + Sync {
     async fn probe(&self) -> ProbeOutcome;
@@ -280,13 +287,16 @@ pub fn probe_from_settings(
 // ---------------------------------------------------------------------------
 
 /// State for the status handler: the Kanidm probe, the static feature
-/// flags resolved from settings at startup, and a short-lived cache of the
-/// last probe outcome.
+/// flags resolved from settings at startup, the session store (for the
+/// `kanidmUrl` visibility check) and a short-lived cache of the last
+/// probe outcome.
 #[derive(Clone)]
 pub struct StatusAppState {
     pub probe: Arc<dyn KanidmStatusProbe>,
     /// [customization] page.enabled, resolved once in main.
     pub customization_page: bool,
+    /// Server-side sessions; a valid active session unlocks `kanidmUrl`.
+    pub sessions: Arc<SessionStore>,
     /// Last probe outcome plus the instant it was taken; shared across
     /// requests so unauthenticated callers cannot trigger one upstream
     /// probe each (KA-11 / KA-30).
@@ -294,10 +304,15 @@ pub struct StatusAppState {
 }
 
 impl StatusAppState {
-    pub fn new(probe: Arc<dyn KanidmStatusProbe>, customization_page: bool) -> Self {
+    pub fn new(
+        probe: Arc<dyn KanidmStatusProbe>,
+        customization_page: bool,
+        sessions: Arc<SessionStore>,
+    ) -> Self {
         Self {
             probe,
             customization_page,
+            sessions,
             cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
@@ -318,17 +333,22 @@ async fn cached_probe(state: &StatusAppState) -> ProbeOutcome {
     outcome
 }
 
-/// True when the request carries a session cookie whose token decodes
-/// locally to a still-active UserAuthToken. No Kanidm call is made — the
-/// token payload's expiry is enough to decide whether to include the
-/// Kanidm URL in the status payload.
-fn request_has_active_session(headers: &HeaderMap) -> bool {
-    headers
+/// True when the request carries a session cookie whose opaque id
+/// resolves to a still-active session in the server-side store. No
+/// Kanidm (and no OIDC refresh) call is made — the stored absolute
+/// expiry is enough to decide whether to include the Kanidm URL in the
+/// status payload.
+fn request_has_active_session(sessions: &SessionStore, headers: &HeaderMap) -> bool {
+    let Some(session_id) = headers
         .get(header::COOKIE)
         .and_then(|value| value.to_str().ok())
         .and_then(extract_session_token)
-        .and_then(|token| decode_user_auth_token(token).ok())
-        .map(|uat| is_active(&uat, OffsetDateTime::now_utc()))
+    else {
+        return false;
+    };
+    sessions
+        .get(session_id)
+        .map(|session| session.is_active(now_unix()))
         .unwrap_or(false)
 }
 
@@ -339,7 +359,7 @@ pub async fn status_handler(
     headers: HeaderMap,
 ) -> Json<StatusResponse> {
     let outcome = cached_probe(&state).await;
-    let include_url = request_has_active_session(&headers);
+    let include_url = request_has_active_session(&state.sessions, &headers);
     Json(compute_response(
         client_version(),
         outcome,
@@ -387,12 +407,16 @@ fn compute_response(
     // An unknown client version (env var missing AND fallback malformed)
     // also disables the comparison rather than guessing a mismatch.
     let parsed_client = parse_version(&client_version);
-    let state =
-        parsed_client.map(|client| version_state(&client, &server)).unwrap_or(StatusState::Alive);
+    let state = parsed_client
+        .map(|client| version_state(&client, &server))
+        .unwrap_or(StatusState::Alive);
 
     StatusResponse {
         state,
-        server_version: Some(format!("{}.{}.{}", server.major, server.minor, server.patch)),
+        server_version: Some(format!(
+            "{}.{}.{}",
+            server.major, server.minor, server.patch
+        )),
         client_version,
         supported_range: parsed_client.map(|client| supported_range(&client)),
         kanidm_url,
@@ -436,7 +460,11 @@ mod tests {
     fn parse_version_accepts_strict_semver() {
         assert_eq!(
             parse_version("1.11.1"),
-            Some(Version { major: 1, minor: 11, patch: 1 })
+            Some(Version {
+                major: 1,
+                minor: 11,
+                patch: 1
+            })
         );
     }
 
@@ -448,7 +476,14 @@ mod tests {
     #[test]
     fn parse_version_rejects_malformed_values() {
         for value in [
-            "", "1", "1.11", "1.11.1.1", "v1.11.1", "1.11.x", "1.11.1-rc.1", "1..1",
+            "",
+            "1",
+            "1.11",
+            "1.11.1.1",
+            "v1.11.1",
+            "1.11.x",
+            "1.11.1-rc.1",
+            "1..1",
         ] {
             assert_eq!(parse_version(value), None, "value: {value:?}");
         }
@@ -461,29 +496,64 @@ mod tests {
     /// warning; a different major is a conflict in both directions.
     #[test]
     fn version_state_matches_the_design_table() {
-        let v = |major, minor, patch| Version { major, minor, patch };
+        let v = |major, minor, patch| Version {
+            major,
+            minor,
+            patch,
+        };
 
         // identical versions: alive
-        assert_eq!(version_state(&v(1, 11, 1), &v(1, 11, 1)), StatusState::Alive);
+        assert_eq!(
+            version_state(&v(1, 11, 1), &v(1, 11, 1)),
+            StatusState::Alive
+        );
         // same major, different patch: alive in both directions
-        assert_eq!(version_state(&v(1, 11, 1), &v(1, 11, 0)), StatusState::Alive);
-        assert_eq!(version_state(&v(1, 11, 1), &v(1, 11, 2)), StatusState::Alive);
+        assert_eq!(
+            version_state(&v(1, 11, 1), &v(1, 11, 0)),
+            StatusState::Alive
+        );
+        assert_eq!(
+            version_state(&v(1, 11, 1), &v(1, 11, 2)),
+            StatusState::Alive
+        );
         // same major, ±1 minor: alive in both directions
-        assert_eq!(version_state(&v(1, 11, 1), &v(1, 10, 9)), StatusState::Alive);
-        assert_eq!(version_state(&v(1, 11, 1), &v(1, 12, 0)), StatusState::Alive);
+        assert_eq!(
+            version_state(&v(1, 11, 1), &v(1, 10, 9)),
+            StatusState::Alive
+        );
+        assert_eq!(
+            version_state(&v(1, 11, 1), &v(1, 12, 0)),
+            StatusState::Alive
+        );
         // same major, beyond the band: warning
-        assert_eq!(version_state(&v(1, 11, 1), &v(1, 9, 9)), StatusState::VersionWarning);
-        assert_eq!(version_state(&v(1, 11, 1), &v(1, 13, 0)), StatusState::VersionWarning);
+        assert_eq!(
+            version_state(&v(1, 11, 1), &v(1, 9, 9)),
+            StatusState::VersionWarning
+        );
+        assert_eq!(
+            version_state(&v(1, 11, 1), &v(1, 13, 0)),
+            StatusState::VersionWarning
+        );
         // different major: conflict, regardless of direction
-        assert_eq!(version_state(&v(2, 0, 0), &v(1, 11, 1)), StatusState::VersionConflict);
-        assert_eq!(version_state(&v(1, 11, 1), &v(2, 0, 0)), StatusState::VersionConflict);
+        assert_eq!(
+            version_state(&v(2, 0, 0), &v(1, 11, 1)),
+            StatusState::VersionConflict
+        );
+        assert_eq!(
+            version_state(&v(1, 11, 1), &v(2, 0, 0)),
+            StatusState::VersionConflict
+        );
     }
 
     // -- supported_range ----------------------------------------------------
 
     #[test]
     fn supported_range_spans_one_minor_each_way() {
-        let v = |major, minor, patch| Version { major, minor, patch };
+        let v = |major, minor, patch| Version {
+            major,
+            minor,
+            patch,
+        };
 
         assert_eq!(supported_range(&v(1, 11, 1)), "1.10 – 1.12");
         // clamped at minor 0 when the pinned client sits on the first one
@@ -520,8 +590,7 @@ mod tests {
 
     #[test]
     fn compute_response_alive_without_header_skips_version_check() {
-        let response =
-            compute_response("1.11.1", outcome(true, None), Some(TEST_KANIDM_URL), true);
+        let response = compute_response("1.11.1", outcome(true, None), Some(TEST_KANIDM_URL), true);
         assert_eq!(response.state, StatusState::Alive);
         assert_eq!(response.server_version, None);
         assert_eq!(response.supported_range, None);
@@ -631,6 +700,7 @@ mod tests {
                     url: TEST_KANIDM_URL.to_string(),
                 }),
                 true,
+                crate::auth::test_support::default_session_store(),
             )),
         )
     }
@@ -684,35 +754,39 @@ mod tests {
         );
         assert_eq!(body["customizationPage"], json!(true));
         assert!(
-            body["clientVersion"].as_str().is_some_and(|v| !v.is_empty()),
+            body["clientVersion"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty()),
             "clientVersion must be a non-empty string: {body}"
         );
     }
 
     #[tokio::test]
     async fn handler_includes_kanidm_url_for_valid_session_cookie() {
-        let token = crate::auth::token::test_support::fixture_token(
-            "idm_admin@example.com",
-            Some(time::OffsetDateTime::now_utc() + time::Duration::minutes(10)),
-            kanidm_proto::internal::UatPurpose::ReadOnly,
+        let cookie = crate::auth::test_support::session_cookie(
+            &crate::auth::test_support::live_write_session_id(),
         );
-        let cookie = format!("{}={token}", crate::auth::cookie::SESSION_COOKIE_NAME);
         let body = get_status_with_cookie(outcome(true, Some("1.11.1")), Some(&cookie)).await;
         assert_eq!(body["kanidmUrl"], json!(TEST_KANIDM_URL));
     }
 
     #[tokio::test]
     async fn handler_omits_kanidm_url_for_expired_or_garbage_cookie() {
-        let expired = crate::auth::token::test_support::fixture_token(
-            "idm_admin@example.com",
-            Some(time::OffsetDateTime::now_utc() - time::Duration::minutes(10)),
-            kanidm_proto::internal::UatPurpose::ReadOnly,
-        );
         let name = crate::auth::cookie::SESSION_COOKIE_NAME;
         for cookie in [
-            format!("{name}={expired}"),
-            format!("{name}=not-a-jws"),
+            crate::auth::test_support::session_cookie(
+                &crate::auth::test_support::expired_session_id(),
+            ),
+            format!("{name}=not-a-token"),
+            format!("{name}={}", "z".repeat(43)),
+            format!("{name}=short"),
             "other_cookie=xyz".to_string(),
+            // Duplicate session cookies are ambiguous -> no session.
+            format!(
+                "{name}={}; {name}={}",
+                crate::auth::test_support::live_write_session_id(),
+                crate::auth::test_support::live_write_session_id()
+            ),
         ] {
             let body = get_status_with_cookie(outcome(true, Some("1.11.1")), Some(&cookie)).await;
             assert!(
@@ -747,7 +821,11 @@ mod tests {
         });
         let router = Router::new().route(
             "/api/status",
-            get(status_handler).with_state(StatusAppState::new(probe.clone(), true)),
+            get(status_handler).with_state(StatusAppState::new(
+                probe.clone(),
+                true,
+                crate::auth::test_support::default_session_store(),
+            )),
         );
 
         for _ in 0..3 {
@@ -783,6 +861,7 @@ mod tests {
                         url: TEST_KANIDM_URL.to_string(),
                     }),
                     false,
+                    crate::auth::test_support::default_session_store(),
                 )),
             )
             .oneshot(
@@ -794,7 +873,9 @@ mod tests {
             .await
             .expect("router call");
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json body");
         assert_eq!(body["customizationPage"], json!(false));
     }

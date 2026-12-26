@@ -6,6 +6,10 @@
 - **Remediation status: all 30 findings addressed** — see the
   [Remediation log](#remediation-log-branch-securityaudit-remediation) at the end of this
   document, including the accepted residual advisories and the verification record.
+- **OIDC follow-up (`feature/oidc-auth`):** password sign-in was then replaced by Kanidm OIDC
+  sign-in with an admin-group gate and a service-account API token; see
+  [OIDC authentication follow-up](#oidc-authentication-follow-up-featureoidc-auth) at the end
+  for the changed trust model, security review, verification and residual risks.
 - **Scope:** entire repository — Rust/Axum backend (`app/src`, ~11.4k LOC), TypeScript/Lit SPA
   (`app/ui`, 180 files), build scripts, container/compose definitions, CI workflows,
   configuration defaults, and the resolved dependency graph (593 crates, 219 npm packages).
@@ -736,3 +740,141 @@ All 30 findings are addressed on `security/audit-remediation`. Findings marked
   pre-cleanup lockfile (597 packages) saw 13 matches including `humantime`; removing
   `pretty_env_logger` resolved that one.
 - All of the above were run on `security/audit-remediation` after the remediation changes.
+
+---
+
+## OIDC authentication follow-up (`feature/oidc-auth`)
+
+This follow-up, on top of `security/audit-remediation`, replaces username/password sign-in with
+real Kanidm OIDC sign-in and an admin-role gate ("sign in as your Kanidm user with admin roles
+via OIDC"). The findings above remain the audit record of `907b95a` and the remediation log the
+record of `security/audit-remediation`; this section records the later auth-model change.
+
+### What changed
+
+- **Sign-in:** OAuth 2.0 Authorization Code + PKCE (S256) against a confidential Kanidm OAuth2
+  client; endpoints from discovery; ES256 ID-token verification against the provider JWKS with
+  `iss`/`aud`/`azp`/`exp`/`iat`/`nbf`/`nonce`/`sub` checks; server-side one-shot pending login
+  bound to an `HttpOnly; Secure; SameSite=Lax` `__Host-kadmin_oidc_state` cookie (constant-time
+  state compare before the pending entry is consumed); allowlisted error redirects only; the
+  app has no password form and the old `POST /api/auth/login` and `POST /api/auth/reauth` are
+  gone. `return_to` is a validated local path (no open redirect).
+- **Sessions:** only an opaque 43-character random session id is carried in
+  `__Host-kadmin_session` (`HttpOnly; Secure; SameSite=Strict; Path=/`, no `Domain`). The
+  bounded in-memory server-side session holds the identity and group names from the ID token
+  plus the refresh token (never sent to the browser). The ID token is renewed with the refresh
+  grant before expiry; refreshes are serialized, verify `sub` continuity and re-run the admin
+  gate; protocol rejection invalidates the session while a transport failure keeps it until the
+  absolute `session_max_age_secs` cap (default 12 h). A step-up/re-login replaces the prior
+  server-side session (old session id removed). A non-refresh request only touches `last_seen`
+  so a stale clone cannot clobber a concurrent refresh.
+- **Authorization:** `[oidc] admin_groups` (default `["idm_admins"]`) is checked against the
+  ID-token `groups` claim at login and on every refresh; non-members are refused. Group names
+  are matched case-insensitively; realm-suffixed claim values are accepted only when the realm
+  matches the realm part of `preferred_username` (bare names always work); UUID-shaped values
+  are dropped. Kanidm's OAuth2 scope map for the admin groups remains the primary gate; the
+  app-side check is defense in depth. UI section gating follows the signed-in user's groups
+  (cosmetic only; the API enforces the session/write window, never the SPA).
+- **API access / trust model (supersedes KA-22):** Kanidm's `/v1` API does not accept OAuth2
+  access tokens today (kanidm/kanidm#2544), so `/api/kanidm/*` and customization writes call
+  Kanidm with a configured service-account API token (`[kanidm] api_token`, env
+  `APP_KANIDM__API_TOKEN`). The session cookie id, refresh token, client secret and API token
+  never reach the browser or upstream respectively; secrets are redacted in `Debug` and never
+  logged or returned. The service account's Kanidm privileges are the effective authorization
+  ceiling — per-user Kanidm ACLs are no longer enforced through the proxy — so use a dedicated
+  least-privilege service account (normally in `idm_admins` for the console; it inherits the
+  nested IDM admin roles but not `domain_admins`, `system_admins` or `idm_recycle_bin_admins`).
+  KA-12's `whoami` re-validation is gone with the token-in-cookie model; ID-token signature
+  verification replaces it (the old unverified JWS trust was already removed in remediation).
+- **Write window / step-up:** writes are allowed while `min(auth_time, now) +
+  [oidc] write_window_secs` is in the future (default 600 s; missing `auth_time` means no write
+  window; a future `auth_time` is clamped to `now`). Past the window the API answers
+  `403 reauth_required`; the SPA drives `prompt=login` through `/api/auth/reauth`, either in a
+  popup that finishes at `/reauth-complete` (`?ok=1` / `?error=<code>`, with a short-lived
+  `__Host-kadmin_oidc_popup` marker cookie so pre-pending failures still land there) or a full
+  redirect fallback. All writes (proxy, bulk delete, customization, state-changing GET actions)
+  are gated identically to before.
+- **Rate limiting (KA-07 updated):** no username input remains, so limits are per direct peer
+  IP: `/api/auth/login` 30/60 s, `/api/auth/reauth` 30/60 s, `/api/auth/oidc/callback` 60/60 s,
+  returning `429 too_many_requests` + `Retry-After`; a callback 429 leaves the state cookie so
+  the flow can be retried.
+- **Logout (KA-29 updated):** removes the current app session, best-effort revokes its refresh
+  token at Kanidm (5 s cap), always clears the cookie, never fails on provider errors; it does
+  not end the Kanidm SSO session or other browsers' sessions.
+- **Dev/testcontainers:** the dev chain auto-provisions the OAuth2 client (`kanidm-admin`,
+  loopback callback, scope map for the admin groups, consent disabled), a service account
+  (`kanidm-admin-api`) in `idm_admins`, and a read-write API token over real TLS. Dev overlays
+  set `[oidc] write_window_secs = 3600` because the built-in `idm_admin` account's
+  recovered/generated-password session is not reauth-capable at Kanidm (`prompt=login` fails
+  with `SessionMayNotReauth`); debug builds set `KANIDM_DEV_YOLO=1` for the kanidm_client
+  version check (dev only). No secrets are logged.
+- **Config:** `[oidc]` is validated at startup (client id/secret, redirect URI exact path,
+  admin groups, scopes including `openid` + `groups_name`, window bounds, session cap) and
+  `[kanidm] api_token` is required non-empty; env list overrides
+  (`APP_OIDC__ADMIN_GROUPS`, `APP_OIDC__SCOPES`) are comma-separated. Base config ships empty
+  secrets; dev credentials are provisioned at runtime.
+
+### Security review and verification
+
+- An independent adversarial review of the full diff (OIDC protocol/JWS/JWKS handling, session
+  and pending-login lifecycle, refresh races, admin gate, redirect/state/cookie handling, CSRF
+  and cache headers, trust boundary, frontend popup/postMessage, config/secrets, prior
+  KA-01..KA-30 controls) found **no Blocker and no High** issues. Low findings were fixed with
+  regression tests: duplicate session left valid after step-up (now removed), refresh `sub`
+  continuity, stale write-back race (last-seen-only touch), state cookie checked before pending
+  consumption, popup early-failure routing via the marker cookie, comma-separated env list
+  parsing, realm-aware group claim cleaning, `auth_time` clamping, callback 429 keeping the
+  state cookie; router-level CSRF/no-store tests for the new auth routes and whole-`Settings`
+  redaction tests were added.
+- **Unit tests:** default features **474 passed**; `--no-default-features --features
+  customization` **412 passed**; `--no-default-features` **329 passed**; 0 failed.
+- **Docker-gated real-Kanidm tests:** **8/8 passed** (`proxy::integration` headless OIDC flow
+  over real TLS: profile groups, non-admin refused at Kanidm, person CRUD, OAuth2 image
+  roundtrip, upstream 403 mapping, write-window expiry + `prompt=login` redirect, logout
+  invalidation; plus the mail-chain test). Compilation (`cargo check`) and `bun run build` pass.
+- **Dependencies:** `compact_jwt`, `sha2` and `rand` were already in `Cargo.lock` and became
+  direct dependencies; `cargo audit` reports **0 vulnerabilities** (same 11 informational
+  warnings: 2 unmaintained, 9 unsound in build/test-only transitives as listed above).
+- **Dev smoke:** `APP_ENV=development` app startup with the provisioned containers served
+  `GET /api/auth/login` as `302` to `https://localhost:4001/ui/oauth2?...` with the state
+  cookie set. An interactive real-browser Kanidm login/step-up is not automated; the headless
+  authorization-code flow with real Kanidm is the end-to-end proof, and the protocol/step-up
+  paths are covered by unit tests against a loopback mock provider.
+
+### Residual risks and accepted limitations
+
+- **In-memory single-process session and pending-login stores:** a restart signs users out;
+  multiple replicas need shared state or sticky sessions. Maps are bounded and evict oldest
+  entries at capacity (bounded-memory nuisance DoS only; no unbounded growth). One shared OIDC
+  state cookie per browser means starting two sign-ins at once overwrites the first pending
+  flow (restart the login).
+- **Rate limiter placement:** keys on the direct peer address with no `X-Forwarded-For` trust;
+  behind a TLS-terminating reverse proxy all clients share one bucket (availability only).
+  In-memory per process.
+- **Logout scope:** clears the current app session only (not Kanidm SSO or other browsers);
+  refresh tokens of sessions replaced by a step-up are dropped server-side without an explicit
+  revoke and expire at Kanidm (≤16 h default). Refresh tokens rotate; a refresh rejection ends
+  the session.
+- **Admin-group changes** take effect at the next ID-token refresh (≤15 min) and are re-checked
+  at every refresh. Kanidm's discovery does not advertise the `refresh_token` grant, but the
+  grant works and is used without relying on the advertisement.
+- **Step-up (`prompt=login`)** requires a reauth-capable Kanidm session (user-set
+  password/TOTP/passkey). Built-in accounts signed in with a generated/recovered password
+  cannot complete `prompt=login` at Kanidm (Kanidm returns `SessionMayNotReauth`); the dev
+  overlay therefore uses a 3600 s write window, and production deployments should use normal
+  user accounts.
+- **Kanidm authorization error pages:** for some authorization errors (e.g. scope-map Access
+  Denied for a non-admin), Kanidm renders an HTML error page to the browser instead of
+  redirecting to the callback; the app-side admin gate still applies whenever a code is
+  issued, and the scope map is the primary gate. `login_error=not_admin` is reachable when a
+  code is issued for a non-admin (e.g. a broader scope map).
+- **Claim parsing is fail-closed:** a non-array `groups` claim or a missing
+  `preferred_username` refuses sign-in (`auth_failed`); include `profile` in the scopes.
+- **`groups` claim realm rule:** with a single realm and `groups_name` this is an exact
+  case-insensitive name match; realm-suffixed values must match the `preferred_username`
+  realm and UUID-shaped values are ignored.
+- **Trust model:** per-user Kanidm ACL separation in the proxy is intentionally replaced by
+  the OIDC admin gate + service-account API token (see above); the API token is a powerful
+  secret and should be handled as one (env/secret file, least-privilege service account). The
+  token is never sent to the browser and is forwarded only to the configured `[kanidm] url`
+  (HTTPS enforced at startup).

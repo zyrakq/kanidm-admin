@@ -1,17 +1,15 @@
 // app/src/auth/ratelimit.rs
 //
-// Small in-memory sliding-window rate limiter for the credential-checking
-// auth endpoints (login, reauth). std-only: keyed buckets of attempt
-// timestamps, bounded in size and pruned periodically. State is
-// per-process and best-effort — it bounds online password guessing
-// through this app; Kanidm's own account lockout remains the backstop.
+// Small in-memory sliding-window rate limiter for the browser-facing auth
+// endpoints (login start, reauth start, OIDC callback). std-only: keyed
+// buckets of attempt timestamps, bounded in size and pruned
+// periodically. State is per-process and best-effort.
 //
-// Keys are derived from the client socket address and the account
-// identifier. Usernames are normalized (trimmed, ASCII-lowercased).
-// For reauth the account key comes from the locally decoded token's
-// user id, which is advisory (an attacker can vary it); the per-IP
-// bucket still applies. Counters accept both failed and successful
-// attempts: the attempt is counted before the Kanidm call.
+// There is no username input anymore (OIDC sign-in), so the only key is
+// the client IP. Handlers skip rate limiting when no client address is
+// available (unit tests and non-TCP embeddings), see `ClientAddr`.
+// Every start attempt is counted before any provider call; the callback
+// counts every hit before touching the pending-login store.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -29,21 +27,17 @@ use axum::http::request::Parts;
 /// when an attacker floods distinct keys).
 pub const MAX_BUCKETS: usize = 10_000;
 
-/// Login: at most 20 attempts per client IP per 60 s window.
-pub const LOGIN_PER_IP_LIMIT: usize = 20;
+/// Login start: at most 30 attempts per client IP per 60 s window.
+pub const LOGIN_PER_IP_LIMIT: usize = 30;
 pub const LOGIN_PER_IP_WINDOW: Duration = Duration::from_secs(60);
 
-/// Login: at most 10 attempts per normalized username per 60 s window.
-pub const LOGIN_PER_USERNAME_LIMIT: usize = 10;
-pub const LOGIN_PER_USERNAME_WINDOW: Duration = Duration::from_secs(60);
-
-/// Reauth: at most 20 attempts per client IP per 60 s window.
-pub const REAUTH_PER_IP_LIMIT: usize = 20;
+/// Reauth (step-up) start: at most 30 attempts per client IP per 60 s.
+pub const REAUTH_PER_IP_LIMIT: usize = 30;
 pub const REAUTH_PER_IP_WINDOW: Duration = Duration::from_secs(60);
 
-/// Reauth: at most 20 attempts per token user id per 60 s window.
-pub const REAUTH_PER_USER_LIMIT: usize = 20;
-pub const REAUTH_PER_USER_WINDOW: Duration = Duration::from_secs(60);
+/// OIDC callback: at most 60 hits per client IP per 60 s window.
+pub const CALLBACK_PER_IP_LIMIT: usize = 60;
+pub const CALLBACK_PER_IP_WINDOW: Duration = Duration::from_secs(60);
 
 /// Number of checks between full sweeps of expired buckets.
 const CLEANUP_INTERVAL: usize = 1024;
@@ -171,15 +165,10 @@ impl RateLimiter {
 /// Ceiling of `remaining` in whole seconds, at least 1.
 fn retry_after_secs(remaining: Duration) -> u64 {
     let millis = remaining.as_millis();
-    ((millis + 999) / 1000).max(1) as u64
+    millis.div_ceil(1000).max(1) as u64
 }
 
-/// Normalized username used as a rate-limit bucket key.
-pub fn normalize_username(username: &str) -> String {
-    username.trim().to_ascii_lowercase()
-}
-
-/// Login / reauth attempt limiter with the concrete policy applied.
+/// Per-IP auth endpoint limiter with the concrete policy applied.
 pub struct AuthRateLimiter {
     limiter: RateLimiter,
 }
@@ -197,33 +186,25 @@ impl AuthRateLimiter {
         }
     }
 
-    /// Count one login attempt against the client IP and the normalized
-    /// username. Returns `Err(retry_after_secs)` when either bucket is
-    /// exhausted.
-    pub fn check_login(&self, client_ip: IpAddr, username: &str) -> Result<(), u64> {
-        let ip_key = format!("login:ip:{client_ip}");
+    /// Count one login-start attempt against the client IP.
+    pub fn check_login(&self, client_ip: IpAddr) -> Result<(), u64> {
+        let key = format!("login:ip:{client_ip}");
         self.limiter
-            .check(&ip_key, LOGIN_PER_IP_LIMIT, LOGIN_PER_IP_WINDOW)?;
-
-        let username_key = format!("login:user:{}", normalize_username(username));
-        self.limiter.check(
-            &username_key,
-            LOGIN_PER_USERNAME_LIMIT,
-            LOGIN_PER_USERNAME_WINDOW,
-        )
+            .check(&key, LOGIN_PER_IP_LIMIT, LOGIN_PER_IP_WINDOW)
     }
 
-    /// Count one reauth attempt against the client IP and the token's
-    /// user id. Returns `Err(retry_after_secs)` when either bucket is
-    /// exhausted.
-    pub fn check_reauth(&self, client_ip: IpAddr, user_id: &str) -> Result<(), u64> {
-        let ip_key = format!("reauth:ip:{client_ip}");
+    /// Count one reauth-start attempt against the client IP.
+    pub fn check_reauth(&self, client_ip: IpAddr) -> Result<(), u64> {
+        let key = format!("reauth:ip:{client_ip}");
         self.limiter
-            .check(&ip_key, REAUTH_PER_IP_LIMIT, REAUTH_PER_IP_WINDOW)?;
+            .check(&key, REAUTH_PER_IP_LIMIT, REAUTH_PER_IP_WINDOW)
+    }
 
-        let user_key = format!("reauth:user:{user_id}");
+    /// Count one OIDC callback hit against the client IP.
+    pub fn check_callback(&self, client_ip: IpAddr) -> Result<(), u64> {
+        let key = format!("callback:ip:{client_ip}");
         self.limiter
-            .check(&user_key, REAUTH_PER_USER_LIMIT, REAUTH_PER_USER_WINDOW)
+            .check(&key, CALLBACK_PER_IP_LIMIT, CALLBACK_PER_IP_WINDOW)
     }
 }
 
@@ -406,110 +387,67 @@ mod tests {
     }
 
     #[test]
-    fn login_policy_limits_per_username_across_ips() {
-        let limiter = AuthRateLimiter::new();
-
-        // Rotate IPs so only the username bucket can trip (10 per window).
-        for i in 0..LOGIN_PER_USERNAME_LIMIT {
-            let ip: IpAddr = format!("203.0.113.{}", i + 1).parse().expect("ip");
-            assert_eq!(
-                limiter.check_login(ip, "  Alice "),
-                Ok(()),
-                "attempt {i} under username limit"
-            );
-        }
-        let fresh_ip: IpAddr = "198.51.100.1".parse().expect("ip");
-        let retry = limiter
-            .check_login(fresh_ip, "alice")
-            .expect_err("username bucket exhausted");
-        assert!(retry >= 1 && retry <= 60, "retry after: {retry}");
-
-        // Case and whitespace are folded into the same bucket.
-        assert!(
-            limiter.check_login(fresh_ip, " ALICE ").is_err(),
-            "normalized username shares the bucket"
-        );
-
-        // A different username from a fresh IP is unaffected.
-        assert_eq!(
-            limiter
-                .check_login("198.51.100.2".parse().expect("ip"), "bob")
-                .is_ok(),
-            true
-        );
-    }
-
-    #[test]
-    fn login_policy_limits_per_ip_even_with_rotating_usernames() {
+    fn login_policy_limits_per_ip() {
         let limiter = AuthRateLimiter::new();
         let ip: IpAddr = "203.0.113.9".parse().expect("ip");
         for i in 0..LOGIN_PER_IP_LIMIT {
             assert_eq!(
-                limiter.check_login(ip, &format!("user{i}")),
+                limiter.check_login(ip),
                 Ok(()),
                 "attempt {i} under ip limit"
             );
         }
-        let retry = limiter
-            .check_login(ip, "fresh-user")
-            .expect_err("ip bucket exhausted");
-        assert!(retry >= 1 && retry <= 60, "retry after: {retry}");
+        let retry = limiter.check_login(ip).expect_err("ip bucket exhausted");
+        assert!((1..=60).contains(&retry), "retry after: {retry}");
         // Another IP is unaffected.
         assert_eq!(
-            limiter.check_login("203.0.113.10".parse().expect("ip"), "fresh-user"),
+            limiter.check_login("203.0.113.10".parse().expect("ip")),
             Ok(())
         );
     }
 
     #[test]
-    fn reauth_policy_limits_per_user_across_ips() {
-        let limiter = AuthRateLimiter::new();
-
-        // Rotate IPs so only the token user-id bucket can trip (20/window).
-        for i in 0..REAUTH_PER_USER_LIMIT {
-            let ip: IpAddr = format!("203.0.113.{}", i + 1).parse().expect("ip");
-            assert_eq!(
-                limiter.check_reauth(ip, "user-id-1"),
-                Ok(()),
-                "attempt {i} under reauth user limit"
-            );
-        }
-        let fresh_ip: IpAddr = "198.51.100.1".parse().expect("ip");
-        let retry = limiter
-            .check_reauth(fresh_ip, "user-id-1")
-            .expect_err("per-user reauth bucket exhausted");
-        assert!(retry >= 1 && retry <= 60, "retry after: {retry}");
-
-        // A different user id from a fresh IP is unaffected.
-        assert!(limiter
-            .check_reauth("198.51.100.2".parse().expect("ip"), "user-id-2")
-            .is_ok());
-    }
-
-    #[test]
-    fn reauth_policy_limits_per_ip_with_rotating_user_ids() {
+    fn reauth_policy_limits_per_ip() {
         let limiter = AuthRateLimiter::new();
         let ip: IpAddr = "203.0.113.20".parse().expect("ip");
-
         for i in 0..REAUTH_PER_IP_LIMIT {
-            assert_eq!(
-                limiter.check_reauth(ip, &format!("user-{i}")),
-                Ok(()),
-                "attempt {i} under reauth ip limit"
-            );
+            assert_eq!(limiter.check_reauth(ip), Ok(()), "attempt {i}");
         }
-        let retry = limiter
-            .check_reauth(ip, "user-fresh")
-            .expect_err("reauth ip bucket exhausted");
-        assert!(retry >= 1 && retry <= 60, "retry after: {retry}");
+        let retry = limiter.check_reauth(ip).expect_err("reauth ip bucket");
+        assert!((1..=60).contains(&retry), "retry after: {retry}");
+        assert_eq!(
+            limiter.check_reauth("203.0.113.21".parse().expect("ip")),
+            Ok(())
+        );
     }
 
     #[test]
-    fn normalize_username_trims_and_lowercases() {
+    fn callback_policy_limits_per_ip() {
+        let limiter = AuthRateLimiter::new();
+        let ip: IpAddr = "203.0.113.30".parse().expect("ip");
+        for i in 0..CALLBACK_PER_IP_LIMIT {
+            assert_eq!(limiter.check_callback(ip), Ok(()), "attempt {i}");
+        }
+        let retry = limiter.check_callback(ip).expect_err("callback ip bucket");
+        assert!((1..=60).contains(&retry), "retry after: {retry}");
         assert_eq!(
-            normalize_username("  Idm_Admin@Example.COM \t"),
-            "idm_admin@example.com"
+            limiter.check_callback("203.0.113.31".parse().expect("ip")),
+            Ok(())
         );
+    }
+
+    #[test]
+    fn endpoint_buckets_are_independent_for_same_ip() {
+        let limiter = AuthRateLimiter::new();
+        let ip: IpAddr = "203.0.113.40".parse().expect("ip");
+        // Exhaust only the login bucket.
+        for _ in 0..LOGIN_PER_IP_LIMIT {
+            assert!(limiter.check_login(ip).is_ok());
+        }
+        assert!(limiter.check_login(ip).is_err());
+        // Callback and reauth buckets for the same IP are untouched.
+        assert!(limiter.check_callback(ip).is_ok());
+        assert!(limiter.check_reauth(ip).is_ok());
     }
 
     #[test]

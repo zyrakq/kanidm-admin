@@ -9,6 +9,8 @@ pub mod customization;
 pub mod frontend;
 pub mod kanidm;
 pub mod loader;
+pub mod oidc;
+pub mod secret;
 pub mod server;
 #[cfg(feature = "testcontainer")]
 pub mod testcontainer;

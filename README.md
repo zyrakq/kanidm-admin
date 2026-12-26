@@ -18,6 +18,9 @@ service accounts, OAuth2 clients and more.
 
 ## Documentation
 
+- [Authentication and authorization](docs/authentication.md) — Kanidm OIDC
+  sign-in, the admin-group gate, the API-token model, operator setup and
+  configuration reference
 - [Customization](docs/customization.md) — logo/favicon overrides and
   light/dark theme variants
 - [Running in containers](docs/containers.md) — Docker Compose, the dev
@@ -81,11 +84,17 @@ service accounts, OAuth2 clients and more.
 - **OAuth2** — configure OAuth2 resource servers and clients
 - **Applications, system settings, messages** — further admin sections
 - **Sync & recycle bin** — sync state overview and soft-deleted entry recovery
-- **Session auth** — password sign-in with an HttpOnly session cookie
-  (Kanidm JWS) and privilege step-up (re-authentication) for write actions
-- **Secure proxying** — the Rust backend proxies Kanidm API calls on behalf
-  of the authenticated session; no direct browser-to-Kanidm traffic, and
-  Kanidm ACLs remain the sole authorization authority
+- **Session auth** — Kanidm OIDC sign-in (Authorization Code + PKCE S256,
+  confidential client) with an opaque HttpOnly session cookie; no app-side
+  password form, and no Kanidm password ever reaches the app. Write actions
+  require a recent Kanidm authentication (step-up via `prompt=login`)
+- **Admin role gate** — sign-in is limited to members of configured Kanidm
+  admin groups (default `idm_admins`) checked from the ID token at login and
+  every refresh; non-members are refused
+- **Secure proxying** — the Rust backend proxies Kanidm API calls for the
+  authenticated session with a server-side service-account API token (the
+  OIDC access token is not accepted by Kanidm's `/v1` API yet); no direct
+  browser-to-Kanidm traffic, and the session cookie is never sent upstream
 - **Light & dark themes** — with flash-free theme initialization
 - **Internationalization** — English, Russian, Spanish, Simplified Chinese
 - **Version compatibility indicator** — footer status dot and banner when the
@@ -99,15 +108,18 @@ service accounts, OAuth2 clients and more.
 | --------- | ------------------------------------------------- |
 | Backend   | Rust, Axum, Tokio, tower-http, `kanidm_client`    |
 | Frontend  | TypeScript, Lit 3, Vite                           |
-| Auth      | Kanidm password login, session cookies, step-up   |
+| Auth      | Kanidm OIDC (Authorization Code + PKCE S256), server-side sessions, step-up |
 
 ## Requirements
 
 - **Rust** (stable, recent) — backend and release builds
 - **Bun** — frontend toolchain for local builds and the dev loop
 - **Kanidm server** reachable over **https** — `[kanidm] url` is validated
-  at startup and must use the `https://` scheme (the password and bearer
-  token are sent to that origin)
+  at startup and must use the `https://` scheme (the API token, OIDC client
+  secret and OIDC tokens are sent to that origin)
+- **A Kanidm OAuth2/OIDC client and a service-account API token** — required
+  at startup (the dev container chain provisions them automatically); see
+  [Authentication and authorization](docs/authentication.md#operator-setup)
 - **Docker** *(optional)* — for the bundled development Kanidm container and
   the production image
 
@@ -127,17 +139,40 @@ provision it and recover the built-in admin credentials — no pre-existing
 Kanidm server needed. The generated credentials are logged at `debug` level
 (run with `RUST_LOG=debug` to see them; they are not printed at the default
 `info` filter).
+The dev chain also **provisions sign-in**: it creates the confidential OAuth2
+client `kanidm-admin` (redirect
+`http://localhost:4000/api/auth/oidc/callback`), the `idm_admins` scope map
+and a `kanidm-admin-api` service account with a read-write API token, and
+injects them into the runtime settings. Sign-in goes through **Kanidm's own
+login page**: open `http://localhost:4000`, click **Sign in with Kanidm** and
+use the recovered dev credentials. The app has no password form. The dev
+`idm_admin` account signs in with a recovered generated password, which
+Kanidm cannot use for step-up re-authentication (`prompt=login` answers
+`SessionMayNotReauth`); the dev overlays therefore set the maximum write
+window, `[oidc] write_window_secs = 3600` (base default 600), so the built-in
+account works without step-up — production should use a real account with
+MFA/password for full step-up testing (see
+[Authentication and authorization](docs/authentication.md#dev-container-mode)).
 The containers are **opt-in**: they start only when the
 `[testcontainer]` master switch is enabled (see
 [Running in containers](docs/containers.md#dev-testcontainers)).
 Frontend source edits trigger a rebuild (`bun watch`) and are served live.
 
-To develop against an existing Kanidm instance instead:
+To develop against an existing Kanidm instance instead, register the OAuth2
+client and service account as described in
+[Authentication and authorization](docs/authentication.md#operator-setup) and
+configure the connection:
 
 ```toml
-# app/appsettings.toml (or a local overlay)
+# app/appsettings.local.toml (gitignored) or a local overlay
 [kanidm]
 url = "https://idm.example.com"
+api_token = "..."            # or APP_KANIDM__API_TOKEN
+
+[oidc]
+client_id = "kanidm-admin"
+client_secret = "..."        # or APP_OIDC__CLIENT_SECRET
+redirect_uri = "https://kanidm-admin.example.com/api/auth/oidc/callback"
 
 [testcontainer.kanidm]
 enabled = false
@@ -162,15 +197,30 @@ covered in [Running in containers](docs/containers.md).
 ## Configuration
 
 Settings are layered TOML files: `app/appsettings.toml` (base), then
-`app/appsettings.{APP_ENV}.toml` (`APP_ENV` defaults to `development`).
+`app/appsettings.{APP_ENV}.toml` (`APP_ENV` defaults to `development`),
+`app/appsettings.local.toml` (gitignored personal overrides) and `APP_*`
+environment variables (`APP_SERVER__ADDRESS` style; list-valued keys are
+comma-separated, e.g. `APP_OIDC__ADMIN_GROUPS=idm_admins,ops_admins`).
 
-| Setting                 | Default                        | Description                                     |
-| ----------------------- | ------------------------------ | ----------------------------------------------- |
-| `server.address`        | `0.0.0.0:4000`                 | HTTP bind address (plain HTTP — see Security)   |
-| `frontend.serve_from`   | `disk` (dev) / `embedded` (prod) | Serve the SPA from disk or the embedded assets |
-| `frontend.watch`        | `false`                        | `bun watch` live rebuild (development)          |
-| `kanidm.url`            | `https://localhost:8443`       | Kanidm server URL — **must be https**, validated at startup |
+| Setting                   | Default                           | Description                                     |
+| ------------------------- | --------------------------------- | ----------------------------------------------- |
+| `server.address`          | `0.0.0.0:4000`                    | HTTP bind address (plain HTTP — see Security)   |
+| `frontend.serve_from`     | `disk` (dev) / `embedded` (prod)  | Serve the SPA from disk or the embedded assets |
+| `frontend.watch`          | `false`                           | `bun watch` live rebuild (development)          |
+| `kanidm.url`              | `https://localhost:8443`          | Kanidm server URL — **must be https**, validated at startup |
+| `kanidm.api_token`        | `""` (required)                   | Service-account API token for Kanidm `/v1` calls — secret; env `APP_KANIDM__API_TOKEN` |
+| `oidc.client_id`          | `""` (required)                   | Kanidm OAuth2 client name (must match the Kanidm client) |
+| `oidc.client_secret`      | `""` (required)                   | Confidential client secret — secret; env `APP_OIDC__CLIENT_SECRET` |
+| `oidc.redirect_uri`       | `""` (required)                   | Callback URL, `https://<app-host>/api/auth/oidc/callback` (loopback HTTP allowed in dev) |
+| `oidc.admin_groups`       | `["idm_admins"]`                  | Bare Kanidm group names allowed to sign in (case-insensitive); checked from the ID token `groups` claim |
+| `oidc.scopes`             | `["openid", "profile", "groups_name"]` | Requested scopes — must contain `openid` and `groups_name` |
+| `oidc.write_window_secs`  | `600`                             | Recent-authentication window for writes (1–3600) — `min(auth_time, now) + window` |
+| `oidc.session_max_age_secs` | `43200`                         | Absolute session cap (≥ `write_window_secs`, ≤ 604800) |
 
+The OIDC and API-token settings are required at startup outside dev
+testcontainer mode; the dev chain provisions them. Key-by-key validation and
+operator setup are in
+[Authentication and authorization](docs/authentication.md#configuration-reference).
 The `testcontainer.*` settings are documented in
 [Running in containers](docs/containers.md#settings), the
 `customization.*` settings in
@@ -181,30 +231,72 @@ The `testcontainer.*` settings are documented in
 A full code audit and its remediation record live in
 [SECURITY_AUDIT.md](SECURITY_AUDIT.md) — all 30 findings are addressed on
 the `security/audit-remediation` branch, including the accepted residual
-advisories listed there.
+advisories listed there. The Kanidm OIDC sign-in follow-up (with its own
+security review and residual risks) is recorded in the same document under
+`feature/oidc-auth`.
 
-- **Trust model (KA-22):** Kanidm ACLs are the **sole authorization
-  authority**. The app has no server-side admin group; the SPA's section
-  gating is cosmetic. Any Kanidm account that can authenticate reaches the
-  proxy under its path allowlist, and every proxied call re-attaches the
-  user's own bearer token so Kanidm enforces what that account may do.
-  Restrict what operators can do with Kanidm ACPs.
-- **Sessions:** Kanidm password login stores the raw Kanidm JWS in the
-  cookie `__Host-kadmin_session` (`HttpOnly; Secure; SameSite=Strict;
-  Path=/`, no `Domain`), with strict cookie parsing (duplicate, empty or
-  bad-charset values rejected). `GET /api/auth/session` re-validates the
-  token with Kanidm (`whoami`) — `401` on a rejected token, `502` when
-  Kanidm is unreachable. Logout only clears local state after the server
-  succeeds.
+- **Authentication (OIDC):** sign-in is Kanidm OIDC — Authorization Code +
+  PKCE S256 against a confidential OAuth2 client, endpoints from discovery,
+  ID-token JWS verified (ES256; `iss`/`aud`/`exp`/`iat`/`nonce`/`azp`).
+  The app has no password form and never receives a Kanidm password; the
+  OIDC state, nonce and PKCE verifier stay server-side, and `return_to` is
+  restricted to safe local paths. See
+  [Authentication and authorization](docs/authentication.md).
+- **Authorization and trust model:** sign-in is gated on membership in
+  `[oidc] admin_groups` (default `idm_admins`), read from the ID token
+  `groups` claim at login and on every refresh; non-members are refused.
+  The Kanidm-side scope map is the primary gate and the app-side group check
+  is defense in depth for broader scope maps or mid-session group changes.
+  Kanidm's `/v1` API does not accept OAuth2 access tokens
+  ([kanidm#2544](https://github.com/kanidm/kanidm/issues/2544)), so proxied
+  calls authenticate with the server-side service-account API token
+  `[kanidm] api_token`: the effective Kanidm privileges are that service
+  account's, so use a dedicated least-privilege account (normally in
+  `idm_admins` for the full console). This replaces the earlier KA-22 model
+  in which every call re-attached the user's own Kanidm bearer token and
+  Kanidm ACLs were the sole authority; per-user ACL separation is not
+  enforced by the proxy today.
+- **Sessions and secrets:** the browser holds only an opaque session id in
+  `__Host-kadmin_session` (`HttpOnly; Secure; SameSite=Strict; Path=/`, no
+  `Domain`; strict parsing rejects duplicate, empty or bad-charset values).
+  The in-memory session store keeps identity, groups and the refresh token
+  server-side; the ID token is renewed with the refresh grant and re-checked
+  against the admin gate, with an absolute cap (`session_max_age_secs`,
+  default 12 h). A restart signs users out; multiple replicas need shared
+  state or sticky sessions. The API token and client secret are server-side
+  only, redacted in debug output and never in responses, logs or redirect
+  URLs; no OIDC token (ID, access or refresh) is returned in an API response,
+  and the session cookie is never sent upstream. `401 session_expired`
+  clears the cookie; logout removes the current app session, best-effort
+  revokes its refresh token at Kanidm and clears the cookie (it does not
+  end the Kanidm SSO session or other browsers' sessions). A step-up or
+  re-login in the same browser replaces the prior server-side session: the
+  old session id is removed and only the new session remains.
+- **Step-up:** writes require a recent authentication
+  (`min(auth_time, now) + [oidc] write_window_secs`, default 600 s — a
+  provider clock ahead of the app cannot extend the window, and a missing
+  `auth_time` means no write window until step-up). Past the window the
+  API answers `403 reauth_required` and the SPA re-authenticates with
+  Kanidm (`prompt=login`) in a popup or full redirect before retrying. A
+  failed popup step-up lands on `/reauth-complete?error=<code>`; a failed
+  non-popup flow (normal sign-in or the blocked-popup fallback) lands on
+  `/?login_error=<code>`. Step-up needs a
+  reauth-capable Kanidm session (user-set password/TOTP/passkey);
+  built-in accounts signed in with a generated/recovered password cannot
+  re-authenticate.
 - **CSRF:** mutating requests carrying `Origin` must match `Host` (or the
   first `X-Forwarded-Host`), and `Sec-Fetch-Site`, when present, must be
   `same-origin`/`none`. Requests with neither header (non-browser clients)
   pass. Reverse proxies that rewrite `Host` must preserve it or set
   `X-Forwarded-Host`.
-- **Rate limiting:** login is limited to 20 attempts/min per client IP and
-  10/min per normalized username; re-auth to 20/min per IP and 20/min per
-  user id. Exceeding a limit returns `429 too_many_requests` with
-  `Retry-After`. The limiter is in-memory per process.
+- **Rate limiting:** per-IP sliding-window limits cover the OIDC entry
+  points: `/api/auth/login` 30 per 60 s, `/api/auth/reauth` 30 per 60 s and
+  `/api/auth/oidc/callback` 60 per 60 s. Exceeding a limit returns
+  `429 too_many_requests` with `Retry-After`. The limiter keys on the
+  **direct peer address** (no `X-Forwarded-For` trust), so behind a
+  TLS-terminating reverse proxy all clients share one bucket — size and plan
+  accordingly. A 429 on the callback leaves the OIDC state cookie in place so
+  the flow can be retried. The limiter is in-memory per process.
 - **Proxy hardening:** the upstream target is parsed and normalized
   *before* the allowlist (dot-segment traversal, `//`, backslash, control
   chars and `%2f`/`%5c` rejected), and the normalized path+query is what is
@@ -212,8 +304,9 @@ advisories listed there.
   200 chars of upstream error text, 10 MB request body, 60 s request
   timeout, 256 concurrent requests. The write-window precheck covers
   POST/PUT/PATCH/DELETE and the state-changing `GET` actions
-  (`_credential/_update_intent`, `_message/_send_test`); it is advisory,
-  because Kanidm re-enforces ACLs on every call.
+  (`_credential/_update_intent`, `_message/_send_test`); it is enforced by
+  the app before any upstream call, and Kanidm then enforces the service
+  account's ACLs on the forwarded call.
 - **HTTP security headers:** every response carries CSP (with a SHA-256
   hash allow-listing the inline anti-FART theme script; the app entry is
   the external module `app/ui/src/main.ts`), `X-Content-Type-Options:

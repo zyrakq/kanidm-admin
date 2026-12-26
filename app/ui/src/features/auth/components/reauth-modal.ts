@@ -7,16 +7,15 @@ import '@/shared/components/ui-button';
 import { reauthModalStyles } from './reauth-modal.styles';
 
 // Global step-up modal. The auth service opens it via the
-// 'auth-step-up-open' window event and awaits the password through
-// authService.submitStepUp / cancelStepUp.
+// 'auth-step-up-open' window event and awaits the user's decision through
+// authService.confirmStepUp / cancelStepUp. Confirming starts the Kanidm
+// re-authentication popup (the service owns that flow); the modal itself
+// only collects the decision, so it closes as soon as one is made.
 
 @customElement('reauth-modal')
 @localized()
 export class ReauthModal extends LitElement {
   @state() private isOpen = false;
-  @state() private hasError = false;
-  @state() private password = '';
-  @state() private pending = false;
 
   connectedCallback(): void {
     super.connectedCallback();
@@ -31,13 +30,7 @@ export class ReauthModal extends LitElement {
     document.body.style.overflow = '';
   }
 
-  private handleStepUpRequest = (event: Event): void => {
-    const detail = (event as CustomEvent<{ error: string | null }>).detail;
-    // The raw backend message is English; the modal localizes by the
-    // presence of the error flag (it is always invalid_credentials).
-    this.hasError = detail?.error != null;
-    this.password = '';
-    this.pending = false;
+  private handleStepUpRequest = (): void => {
     this.open();
   };
 
@@ -48,25 +41,19 @@ export class ReauthModal extends LitElement {
 
   private close(): void {
     this.isOpen = false;
-    this.password = '';
-    this.pending = false;
     document.body.style.overflow = '';
   }
 
   private handleKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.isOpen && !this.pending) {
+    if (e.key === 'Escape' && this.isOpen) {
       this.handleCancel();
     }
   };
 
   private handleOverlayClick(e: MouseEvent): void {
-    if (e.target === e.currentTarget && !this.pending) {
+    if (e.target === e.currentTarget) {
       this.handleCancel();
     }
-  }
-
-  private handlePasswordInput(e: Event): void {
-    this.password = (e.target as HTMLInputElement).value;
   }
 
   private handleCancel(): void {
@@ -74,17 +61,11 @@ export class ReauthModal extends LitElement {
     authService.cancelStepUp();
   }
 
-  private handleSubmit(e: Event): void {
-    e.preventDefault();
-    if (this.pending || !this.password) {
-      return;
-    }
-    // The service performs the reauth call and re-opens this modal with
-    // an error flag when the password is wrong.
-    const password = this.password;
-    this.pending = true;
+  private handleConfirm(): void {
+    // The service opens the Kanidm popup and retries the operation once
+    // re-authentication succeeded or cancelled, so the modal is done here.
     this.close();
-    authService.submitStepUp(password);
+    authService.confirmStepUp();
   }
 
   render() {
@@ -93,50 +74,33 @@ export class ReauthModal extends LitElement {
     }
 
     return html`
-      <div class="modal-overlay" @click=${this.handleOverlayClick}>
+      <div
+        class="modal-overlay"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="reauth-modal-title"
+        @click=${this.handleOverlayClick}
+      >
         <div class="modal-card">
           <div class="modal-header">
-            <span class="modal-title">${msg('Elevated access required')}</span>
+            <span class="modal-title" id="reauth-modal-title"
+              >${msg('Elevated access required')}</span
+            >
           </div>
           <div class="modal-content">
             <p class="modal-message">
               ${msg(
-                'This operation requires elevated privileges. Enter your password to continue.'
+                'This operation requires a recent sign-in. Kanidm will ask you to re-authenticate in a separate window before the change is applied.'
               )}
             </p>
-            <form class="form" @submit=${this.handleSubmit}>
-              <div class="field">
-                <label class="label" for="reauth-password"
-                  >${msg('Password')}</label
-                >
-                <input
-                  id="reauth-password"
-                  class="input"
-                  type="password"
-                  autocomplete="current-password"
-                  .value=${this.password}
-                  @input=${this.handlePasswordInput}
-                  autofocus
-                />
-              </div>
-              ${this.hasError
-                ? html`<p class="error" role="alert">
-                    ${msg('Invalid username or password.')}
-                  </p>`
-                : nothing}
-              <div class="actions">
-                <ui-button @click=${this.handleCancel}>
-                  ${msg('Cancel')}
-                </ui-button>
-                <ui-button
-                  variant="primary"
-                  type="submit"
-                  ?disabled=${!this.password}
-                >
-                  ${msg('Confirm')}
-                </ui-button>
-              </div>
-            </form>
+            <div class="actions">
+              <ui-button @click=${this.handleCancel}>
+                ${msg('Cancel')}
+              </ui-button>
+              <ui-button variant="primary" @click=${this.handleConfirm}>
+                ${msg('Re-authenticate with Kanidm')}
+              </ui-button>
+            </div>
           </div>
         </div>
       </div>

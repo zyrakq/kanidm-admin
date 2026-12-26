@@ -14,10 +14,6 @@
   <source>Go to Dashboard</source>
   <target>Ir al Panel de Control</target>
 </trans-unit>
-<trans-unit id="s5e94738a2eeb8943">
-  <source>Sign In</source>
-  <target>Iniciar Sesión</target>
-</trans-unit>
 <trans-unit id="s424c654650973289">
   <source>Change language</source>
   <target>Cambiar idioma</target>
@@ -50,10 +46,6 @@
   <source>Close notification</source>
   <target>Cerrar notificación</target>
 </trans-unit>
-<trans-unit id="s03f42eea72154959">
-  <source>Username</source>
-  <target>Nombre de Usuario</target>
-</trans-unit>
 <trans-unit id="sea6ff86442041be6">
   <source>Signing out...</source>
   <target>Cerrando sesión...</target>
@@ -78,18 +70,6 @@
   <source>Kanidm GitHub</source>
   <target>GitHub de Kanidm</target>
 </trans-unit>
-<trans-unit id="s82f8493b0823a619">
-  <source>Please fill in all fields.</source>
-  <target>Rellene todos los campos.</target>
-</trans-unit>
-<trans-unit id="s91e6aa07b4049238">
-  <source>Invalid username or password.</source>
-  <target>Nombre de usuario o contraseña incorrectos.</target>
-</trans-unit>
-<trans-unit id="s20e2103dce14e0b0">
-  <source>Cannot reach the Kanidm server. Check your connection and try again.</source>
-  <target>No se puede conectar al servidor Kanidm. Compruebe su conexión e inténtelo de nuevo.</target>
-</trans-unit>
 <trans-unit id="sf249dcf6c6b6f8ed">
   <source>Sign in failed. Please try again.</source>
   <target>No se pudo iniciar sesión. Inténtelo de nuevo.</target>
@@ -98,17 +78,9 @@
   <source>Password</source>
   <target>Contraseña</target>
 </trans-unit>
-<trans-unit id="sd4834a205d67ccdf">
-  <source>Signing in...</source>
-  <target>Iniciando sesión...</target>
-</trans-unit>
 <trans-unit id="s5df3d186616238c8">
   <source>Elevated access required</source>
   <target>Se requiere acceso elevado</target>
-</trans-unit>
-<trans-unit id="s5b3391e7ee5bc58a">
-  <source>This operation requires elevated privileges. Enter your password to continue.</source>
-  <target>Esta operación requiere privilegios elevados. Introduzca su contraseña para continuar.</target>
 </trans-unit>
 <trans-unit id="s2ceb11be2290bb1b">
   <source>Cancel</source>
@@ -2816,6 +2788,30 @@
 <trans-unit id="seee2a560fd00f215">
   <source>Managing the design requires an authenticated session with write privileges; you may be asked to re-authenticate before each change. After you finish customizing, disable the page in the configuration ([customization] page.enabled).</source>
   <target>La gestión del diseño requiere una sesión autenticada con privilegios de escritura; es posible que se te pida reautenticarte antes de cada cambio. Cuando termines de personalizar, desactiva la página en la configuración ([customization] page.enabled).</target>
+</trans-unit>
+<trans-unit id="s6324634d412ec2e9">
+  <source>Sign in with Kanidm</source>
+  <target>Iniciar sesión con Kanidm</target>
+</trans-unit>
+<trans-unit id="s7432d451a5c95cb0">
+  <source>Re-authentication finished. This window can be closed.</source>
+  <target>La reautenticación ha finalizado. Puede cerrar esta ventana.</target>
+</trans-unit>
+<trans-unit id="s0d58f053f53970b7">
+  <source>This operation requires a recent sign-in. Kanidm will ask you to re-authenticate in a separate window before the change is applied.</source>
+  <target>Esta operación requiere un inicio de sesión reciente. Kanidm le pedirá que se reautentique en una ventana aparte antes de aplicar el cambio.</target>
+</trans-unit>
+<trans-unit id="sa6df5d993dab7310">
+  <source>Re-authenticate with Kanidm</source>
+  <target>Reautenticarse con Kanidm</target>
+</trans-unit>
+<trans-unit id="sf33c683000dcd216">
+  <source>Your Kanidm account is not a member of a required admin group.</source>
+  <target>Su cuenta de Kanidm no pertenece a ningún grupo de administradores requerido.</target>
+</trans-unit>
+<trans-unit id="sad6d97fa9d9e8515">
+  <source>Re-authentication failed. Please try again.</source>
+  <target>La reautenticación ha fallado. Inténtelo de nuevo.</target>
 </trans-unit>
 </body>
 </file>

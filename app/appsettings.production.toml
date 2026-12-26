@@ -3,3 +3,8 @@ serve_from = "embedded"
 
 [customization]
 page.enabled = false
+
+# Deployment-specific values (not shipped here): the `[oidc]` client
+# settings (client_id, client_secret, redirect_uri, ...) and
+# `[kanidm] api_token`. Set them in an appsettings.local.toml or through
+# the APP_OIDC__* / APP_KANIDM__API_TOKEN environment variables.

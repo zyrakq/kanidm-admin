@@ -2,17 +2,20 @@
 //
 // Single responsibility: orchestrate the dev backend containers —
 // kanidm, kanidm-mail-sender and mailpit — on a shared Docker
-// network, and hand main.rs the effective kanidm settings plus a
-// process-lifetime handle. When [testcontainer.kanidm].enabled is
-// false, `start` is a pass-through of the [kanidm] settings, so
-// the production startup path is unchanged.
+// network, and hand main.rs the effective [kanidm] and [oidc]
+// settings plus a process-lifetime handle. When
+// [testcontainer.kanidm].enabled is false, `start` is a pass-through
+// of the configured [kanidm] and [oidc] settings, so the production
+// startup path is unchanged.
 //
 // The container flow: ensure the shared network, (in-container
 // mode) attach the app's own container, generate the dev mail
 // PKI, run the kanidm cert-generate + server containers, recover
-// the built-in credentials, then mailpit and the mail sender,
-// and prove the chain with smoke checks (kanidm auth, the
-// sender's test mail and its kanidm poll) before serving. The
+// the built-in credentials, provision the app's sign-in (the OIDC
+// client and the service-account API token — see oidc.rs), then
+// mailpit and the mail sender, and prove the chain with smoke
+// checks (kanidm password auth, the API token, the sender's test
+// mail and its kanidm poll) before serving. The
 // generated kanidm CA is written to a temp file (the closest to
 // in-memory the public kanidm_client API allows:
 // add_root_certificate_filepath parses the file at call time),
@@ -24,9 +27,10 @@
 mod kanidm;
 mod log_file;
 mod mail_certs;
-mod mailpit;
 mod mail_sender;
+mod mailpit;
 mod network;
+mod oidc;
 
 mod styles;
 
@@ -34,9 +38,7 @@ mod styles;
 // (app/src/proxy/integration.rs); the gated test in this module
 // uses the module paths directly.
 #[cfg(test)]
-pub(crate) use kanidm::{
-    parse_recover_account_password, ADMIN_USERNAME, IDM_ADMIN_USERNAME,
-};
+pub(crate) use kanidm::{ADMIN_USERNAME, IDM_ADMIN_USERNAME};
 pub(crate) use mailpit::MailpitContainer;
 pub(crate) use network::Mode;
 
@@ -49,6 +51,7 @@ use tracing::{info, warn};
 
 use crate::settings::kanidm::KanidmSettings;
 use crate::settings::loader::Settings;
+use crate::settings::oidc::OidcSettings;
 use crate::settings::testcontainer::TestcontainerSettings;
 
 /// Startup timeout for every dev container (image pull + first
@@ -130,15 +133,22 @@ pub(crate) enum TestcontainersHandle {
 }
 
 impl TestcontainersHandle {
+    /// Effective Kanidm URL of the running dev chain, for the startup
+    /// sign-in hint. None unless the containers are actually running.
+    pub(crate) fn dev_kanidm_url(&self) -> Option<&str> {
+        match self {
+            TestcontainersHandle::Containers { kanidm, .. } => Some(&kanidm.effective.url),
+            TestcontainersHandle::Disabled => None,
+        }
+    }
+
     /// Host-reachable mailpit UI URL for the startup log:
     /// `http://localhost:{ui_port}` in both modes (the UI port is
     /// published loopback-only in both). None when mailpit is not
     /// running (or containers are disabled).
     pub(crate) fn mailpit_url(&self) -> Option<String> {
         let TestcontainersHandle::Containers {
-            mailpit,
-            ui_port,
-            ..
+            mailpit, ui_port, ..
         } = self
         else {
             return None;
@@ -158,35 +168,59 @@ impl Drop for TestcontainersHandle {
     }
 }
 
-/// Resolve the Kanidm settings the app connects with.
+/// Resolve the effective Kanidm and OIDC settings the app runs with.
 ///
 /// Container mode: run the dev containers, recover the built-in
-/// accounts, and return effective settings pointing at the
-/// containers (the [kanidm] section is ignored with a warning).
-/// Disabled mode: pass [kanidm] through unchanged. The master
-/// switch is `[testcontainer] enabled`; the per-container
-/// `enabled` keys select which containers of the chain run.
+/// accounts, provision the OIDC client + service-account API token, and
+/// return effective settings pointing at the containers (the [kanidm]
+/// and [oidc] sections are ignored with a warning). Disabled mode: pass
+/// both sections through unchanged. The master switch is
+/// `[testcontainer] enabled`; the per-container `enabled` keys select
+/// which containers of the chain run.
+///
+/// The returned `[oidc]` settings always carry the provisioned
+/// `client_secret`; the returned `[kanidm]` settings always carry the
+/// provisioned `api_token`, so `auth::app_state_from_settings` succeeds
+/// for the dev chain.
 pub(crate) async fn start(
     settings: &Settings,
-) -> Result<(KanidmSettings, TestcontainersHandle), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    (KanidmSettings, OidcSettings, TestcontainersHandle),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     if !settings.testcontainer.enabled || !settings.testcontainer.kanidm.enabled {
-        return Ok((settings.kanidm.clone(), TestcontainersHandle::Disabled));
+        return Ok((
+            settings.kanidm.clone(),
+            settings.oidc.clone(),
+            TestcontainersHandle::Disabled,
+        ));
     }
-    warn!("[kanidm] url/verify_ca/ca_path are ignored while the testcontainer is enabled");
-    start_containers(&settings.testcontainer).await
+    warn!(
+        "[kanidm] url/verify_ca/ca_path/api_token are ignored while the testcontainer is enabled; the dev chain also provisions the [oidc] client secret and defaults client_id/redirect_uri when they are empty"
+    );
+    start_containers(&settings.testcontainer, &settings.oidc).await
 }
 
-/// Run the full dev container chain and derive the effective
-/// settings. Separate from `start` so the Docker-gated tests can
-/// run it without a full Settings layer.
+/// Run the full dev container chain and derive the effective settings.
+/// Separate from `start` so the Docker-gated tests can run it without a
+/// full Settings layer.
 ///
-/// Order matters: kanidm first (the sender provisions against
-/// it), mailpit second (the sender smoke asserts its API already
-/// holds a message), the sender last.
+/// `oidc_base` is the configured `[oidc]` section: the returned effective
+/// settings keep everything the operator set (admin groups, scopes, write
+/// window, session cap) and fill in only the dev defaults plus the
+/// provisioned client secret. The returned `[kanidm]` settings carry the
+/// provisioned service-account API token.
+///
+/// Order matters: kanidm first (the OIDC client, the API token and the
+/// mail sender are provisioned against it), mailpit second (the sender
+/// smoke asserts its API already holds a message), the sender last.
 pub(crate) async fn start_containers(
     tc: &TestcontainerSettings,
-) -> Result<(KanidmSettings, TestcontainersHandle), Box<dyn std::error::Error + Send + Sync>>
-{
+    oidc_base: &OidcSettings,
+) -> Result<
+    (KanidmSettings, OidcSettings, TestcontainersHandle),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     tc.validate()?;
 
     let mode = network::resolve_mode(&tc.mode)?;
@@ -210,11 +244,37 @@ pub(crate) async fn start_containers(
     // at that point. The handle deletes it on drop (app
     // shutdown).
     let temp_ca = write_temp_ca(&server.ca_pem)?;
-    let effective =
+    let mut effective =
         kanidm::effective_settings(mode, tc.kanidm.host_port, &temp_ca.to_string_lossy());
 
     kanidm::log_dev_credentials(&effective.url, &server.credentials);
+    // Password auth as idm_admin proves TLS trust + the recovered
+    // credentials; the OIDC client and the API token are provisioned
+    // with that session.
     kanidm::smoke_auth(&effective, &server.credentials.idm_admin_password).await?;
+
+    // Effective [oidc] settings: the configured section with the dev
+    // defaults filled in (client id, redirect URI), validated before the
+    // client is created so a broken config fails before any provisioning.
+    let mut effective_oidc = oidc::effective_settings(oidc_base)?;
+    let provisioned = oidc::provision(
+        &effective,
+        &server.credentials.idm_admin_password,
+        &effective_oidc,
+    )
+    .await?;
+    effective_oidc.client_secret = provisioned.client_secret;
+    effective.api_token = provisioned.api_token;
+    // The token is only useful if it really works: bounded smoke against
+    // /v1/self and an admin read with real TLS verification.
+    oidc::smoke_api_token(&effective).await?;
+    info!(
+        client_id = %effective_oidc.client_id,
+        redirect_uri = %effective_oidc.redirect_uri,
+        admin_groups = ?effective_oidc.admin_groups,
+        write_window_secs = effective_oidc.write_window_secs,
+        "dev OIDC client and API token provisioned"
+    );
 
     // In-container mode the effective URL is the Docker DNS name
     // (app-internal), so point the host browser at the published
@@ -222,7 +282,7 @@ pub(crate) async fn start_containers(
     // DNS name, hence the expected browser warning.
     if mode == Mode::InContainer {
         info!(
-            "dev Kanidm UI published at https://localhost:{} (the certificate SAN is the container DNS name, so the browser shows a certificate warning)",
+            "dev Kanidm UI published at https://localhost:{} (the certificate SAN is the container DNS name, so the browser shows a certificate warning); the OIDC origin is https://kanidm:8443, so add '127.0.0.1 kanidm' to /etc/hosts so the browser can follow the sign-in redirect (see docs/containers.md)",
             tc.kanidm.host_port
         );
     }
@@ -239,8 +299,14 @@ pub(crate) async fn start_containers(
             .as_ref()
             .expect("mailpit enabled implies the mail PKI was generated");
         Some(
-            mailpit::run(&tc.mailpit.image, mode, &tc.network, tc.mailpit.ui_port, pki)
-                .await?,
+            mailpit::run(
+                &tc.mailpit.image,
+                mode,
+                &tc.network,
+                tc.mailpit.ui_port,
+                pki,
+            )
+            .await?,
         )
     } else {
         None
@@ -251,9 +317,15 @@ pub(crate) async fn start_containers(
             .as_ref()
             .expect("sender enabled implies mailpit enabled implies the mail PKI");
         let upstream = mailpit::upstream_base(mode, tc.mailpit.ui_port);
-        let container =
-            mail_sender::run(&tc.kanidm_mail_sender, mode, &tc.network, &dev, pki, &upstream)
-                .await?;
+        let container = mail_sender::run(
+            &tc.kanidm_mail_sender,
+            mode,
+            &tc.network,
+            &dev,
+            pki,
+            &upstream,
+        )
+        .await?;
         assert_sender_polling(&container).await?;
         Some(container)
     } else {
@@ -263,6 +335,7 @@ pub(crate) async fn start_containers(
     info!(url = %effective.url, "dev testcontainers ready");
     Ok((
         effective,
+        effective_oidc,
         TestcontainersHandle::Containers {
             kanidm: dev,
             sender,
@@ -437,16 +510,27 @@ mod tests {
         settings.kanidm_mail_sender.enabled = true;
         settings.mailpit.enabled = true;
 
-        let (effective, handle) = start_containers(&settings)
-            .await
-            .expect("the container chain should start and provision");
+        let (effective, effective_oidc, handle) =
+            start_containers(&settings, &crate::settings::oidc::OidcSettings::default())
+                .await
+                .expect("the container chain should start and provision");
 
         // Real verification is the point: the effective settings
         // carry the temp CA and verify_ca = true.
+        assert!(effective.verify_ca, "effective settings must verify the CA");
+        // The chain provisions sign-in: the API token and the OIDC
+        // client secret are in the effective settings and pass the
+        // same validation startup uses.
         assert!(
-            effective.verify_ca,
-            "effective settings must verify the CA"
+            !effective.api_token.is_empty(),
+            "the effective settings must carry the provisioned API token"
         );
+        assert!(
+            !effective_oidc.client_secret.is_empty(),
+            "the effective settings must carry the provisioned client secret"
+        );
+        crate::auth::app_state_from_settings(&effective, &effective_oidc)
+            .expect("the provisioned settings build the app state");
 
         // The sender's startup smoke mail is already delivered.
         let upstream = handle

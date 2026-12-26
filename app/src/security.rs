@@ -134,10 +134,7 @@ fn csrf_violation(headers: &HeaderMap) -> Option<&'static str> {
         }
     }
 
-    let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         // No Origin header. Sec-Fetch-Site (if present) already passed.
         return None;
     };
@@ -278,8 +275,7 @@ mod tests {
                 ]);
             }
             for i in 16..64 {
-                let s0 =
-                    w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
                 let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
                 w[i] = w[i - 16]
                     .wrapping_add(s0)
@@ -486,7 +482,11 @@ mod tests {
             .iter()
             .filter_map(|v| v.to_str().ok())
             .collect();
-        assert_eq!(values.len(), 2, "expected general + sandbox CSP: {values:?}");
+        assert_eq!(
+            values.len(),
+            2,
+            "expected general + sandbox CSP: {values:?}"
+        );
         assert!(
             values
                 .iter()
@@ -595,12 +595,226 @@ mod tests {
     #[test]
     fn origin_host_matching_rules() {
         assert!(origin_matches_host("https://example.com", "example.com"));
-        assert!(origin_matches_host("https://example.com:8443", "example.com:8443"));
+        assert!(origin_matches_host(
+            "https://example.com:8443",
+            "example.com:8443"
+        ));
         assert!(origin_matches_host("http://example.com", "example.com"));
-        assert!(!origin_matches_host("https://example.com:8443", "example.com"));
-        assert!(!origin_matches_host("https://example.com", "example.com:8443"));
-        assert!(!origin_matches_host("https://example.com", "other.example.com"));
+        assert!(!origin_matches_host(
+            "https://example.com:8443",
+            "example.com"
+        ));
+        assert!(!origin_matches_host(
+            "https://example.com",
+            "example.com:8443"
+        ));
+        assert!(!origin_matches_host(
+            "https://example.com",
+            "other.example.com"
+        ));
         assert!(!origin_matches_host("not a url", "example.com"));
         assert!(!origin_matches_host("ftp://example.com", "example.com"));
+    }
+
+    // --- auth route composition: CSRF + headers on /api/auth/* ------------
+
+    /// Routers as `main.rs` wires them: the auth sub-router layered with
+    /// `security_middleware` (outermost), backed by a mock OIDC provider.
+    async fn layered_auth_router() -> (
+        Router,
+        crate::auth::AppState,
+        crate::auth::oidc::test_support::MockOidc,
+    ) {
+        use crate::auth::oidc::test_support::MockOidc;
+        use crate::auth::test_support as ts;
+
+        let mock = MockOidc::start().await;
+        let forwarder = std::sync::Arc::new(
+            crate::proxy::forwarder::test_support::MockForwarder::with_response(
+                crate::proxy::forwarder::test_support::ok_json_response(br#"[]"#),
+            ),
+        );
+        let state = ts::app_state_for_mock(&mock, forwarder);
+        let router = crate::auth::handlers::routes()
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn(security_middleware));
+        (router, state, mock)
+    }
+
+    #[tokio::test]
+    async fn cross_site_logout_is_rejected_before_the_auth_handler_runs() {
+        let (app, state, _mock) = layered_auth_router().await;
+        let session_id = crate::auth::test_support::seed_session(
+            &state,
+            crate::auth::test_support::admin_session(crate::auth::session::now_unix()),
+        );
+        let cookie = crate::auth::test_support::session_cookie(&session_id);
+
+        for (origin, sec_fetch_site) in [
+            (Some("https://evil.example"), None),
+            (None, Some("cross-site")),
+        ] {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header(header::HOST, "admin.example.com:4000")
+                .header(header::COOKIE, &cookie);
+            if let Some(origin) = origin {
+                builder = builder.header(header::ORIGIN, origin);
+            }
+            if let Some(site) = sec_fetch_site {
+                builder = builder.header("sec-fetch-site", site);
+            }
+            let res = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .expect("logout request");
+            assert_eq!(res.status(), axum::http::StatusCode::FORBIDDEN);
+            assert_common_headers(&res);
+            assert_eq!(
+                res.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            assert!(
+                res.headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .next()
+                    .is_none(),
+                "CSRF rejection must not run logout's cookie clear"
+            );
+            let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"], serde_json::json!("access_denied"));
+            // The handler never ran: the server-side session is intact.
+            assert!(
+                state.sessions.get(&session_id).is_some(),
+                "rejected logout must not remove the session"
+            );
+        }
+
+        // Same-origin Origin passes the CSRF check and the auth handler
+        // runs: the session is removed and the logout envelope returned.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/logout")
+            .header(header::HOST, "admin.example.com:4000")
+            .header(header::ORIGIN, "https://admin.example.com:4000")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.expect("logout request");
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        assert_common_headers(&res);
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(state.sessions.get(&session_id).is_none());
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, serde_json::json!({ "ok": true }));
+    }
+
+    #[tokio::test]
+    async fn auth_redirects_and_unauthenticated_session_carry_headers_and_no_store() {
+        let (app, _state, mock) = layered_auth_router().await;
+        let no_store = |res: &Response| {
+            assert_eq!(
+                res.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+        };
+
+        // Login 302 carries no-store + the standard headers.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("login");
+        assert_eq!(res.status(), axum::http::StatusCode::FOUND);
+        assert_common_headers(&res);
+        no_store(&res);
+        let authorize_url = url::Url::parse(
+            res.headers()
+                .get(header::LOCATION)
+                .expect("login location")
+                .to_str()
+                .unwrap(),
+        )
+        .expect("authorize url");
+        let state_cookie = res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find_map(|cookie| {
+                cookie.split(';').next().and_then(|pair| {
+                    pair.strip_prefix(&format!("{}=", crate::auth::cookie::STATE_COOKIE_NAME))
+                        .map(str::to_string)
+                })
+            })
+            .expect("state cookie");
+
+        // Callback 302 (real mock authorize -> callback) carries no-store +
+        // the standard headers.
+        let callback_location = mock
+            .authorize(&authorize_url)
+            .await
+            .expect("mock authorize");
+        let parsed = url::Url::parse(&callback_location).expect("callback url");
+        let uri = format!("{}?{}", parsed.path(), parsed.query().unwrap_or(""));
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header(
+                        header::COOKIE,
+                        format!("{}={state_cookie}", crate::auth::cookie::STATE_COOKIE_NAME),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("callback");
+        assert_eq!(res.status(), axum::http::StatusCode::FOUND);
+        assert_eq!(
+            res.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        assert_common_headers(&res);
+        no_store(&res);
+
+        // Unauthenticated GET /api/auth/session -> 401 no-store + headers.
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("session");
+        assert_eq!(res.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_common_headers(&res);
+        no_store(&res);
+        let bytes = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], serde_json::json!("session_expired"));
     }
 }

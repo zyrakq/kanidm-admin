@@ -20,9 +20,7 @@ use tracing::{debug, info, warn};
 
 use super::log_file::{file_consumer, LogSubfolder};
 use super::styles::{OVERRIDE_CSS, OVERRIDE_CSS_MARKER, OVERRIDE_CSS_PATH};
-use super::{
-    DevCredentials, Mode, CONTAINER_LABEL_KEY, CONTAINER_LABEL_VALUE, STARTUP_TIMEOUT,
-};
+use super::{DevCredentials, Mode, CONTAINER_LABEL_KEY, CONTAINER_LABEL_VALUE, STARTUP_TIMEOUT};
 use crate::settings::kanidm::KanidmSettings;
 
 /// Kanidm HTTPS port inside the container.
@@ -91,10 +89,29 @@ fn kanidm_domain(mode: Mode) -> &'static str {
     }
 }
 
-/// Origin the dev server issues tokens for.
-fn kanidm_origin(mode: Mode) -> String {
-    format!("https://{}:8443", kanidm_domain(mode))
+/// Origin the dev server issues tokens for (and the origin its OIDC
+/// discovery document, issuer and endpoints are built from).
+///
+/// The app validates that the discovery issuer and every endpoint are on
+/// the origin of the configured `[kanidm] url`, and the *browser* is
+/// redirected to the authorization endpoint from that document. So the
+/// origin must be the URL both sides actually reach:
+/// - host mode: the published loopback port, i.e. the effective URL;
+/// - in-container mode: the Docker DNS name on the container port, the
+///   effective URL for the app (a host browser needs the `kanidm`
+///   hostname to resolve to the published port — see docs/containers.md).
+fn kanidm_origin(mode: Mode, host_port: u16) -> String {
+    match mode {
+        Mode::Host => format!("https://{}:{host_port}", kanidm_domain(mode)),
+        Mode::InContainer => format!("https://{}:{KANIDM_HTTPS_PORT}", kanidm_domain(mode)),
+    }
 }
+
+/// Loopback host port the container origin is additionally published on in
+/// in-container mode, so a host browser that resolves the container DNS
+/// name (`kanidm`) can follow the OIDC authorization redirect to the same
+/// origin the app talks to.
+pub(crate) const CONTAINER_ORIGIN_HOST_PORT: u16 = KANIDM_HTTPS_PORT;
 
 /// Host-config modifier that publishes nothing: clears port
 /// bindings and disables publish-all. Used by the transient
@@ -112,18 +129,28 @@ pub(super) fn publish_nothing() -> impl Fn(&mut HostConfig) + Send + Sync + 'sta
 /// loopback-only binding for 8443 on the configured host port,
 /// nothing else published (3636 stays unreachable). In-container
 /// mode publishes the same loopback port so a host browser can
-/// reach the dev Kanidm directly; the app itself still talks to
-/// the container over the Docker DNS name. The runner derives the
-/// same binding from with_mapped_port with a wildcard IP; this
-/// pins both the IP and the port.
-fn loopback_https(host_port: u16) -> impl Fn(&mut HostConfig) + Send + Sync + 'static {
+/// reach the dev Kanidm directly, PLUS the container origin's own port
+/// (8443) so a host browser that resolves the container DNS name can
+/// follow the OIDC authorization redirect to the origin the discovery
+/// document advertises; the app itself still talks to the container over
+/// the Docker DNS name. The runner derives the same binding from
+/// with_mapped_port with a wildcard IP; this pins both the IP and the
+/// port.
+fn loopback_https(mode: Mode, host_port: u16) -> impl Fn(&mut HostConfig) + Send + Sync + 'static {
     move |config: &mut HostConfig| {
+        let mut bindings = vec![PortBinding {
+            host_ip: Some("127.0.0.1".to_string()),
+            host_port: Some(host_port.to_string()),
+        }];
+        if mode == Mode::InContainer && host_port != CONTAINER_ORIGIN_HOST_PORT {
+            bindings.push(PortBinding {
+                host_ip: Some("127.0.0.1".to_string()),
+                host_port: Some(CONTAINER_ORIGIN_HOST_PORT.to_string()),
+            });
+        }
         config.port_bindings = Some(PortMap::from([(
             format!("{KANIDM_HTTPS_PORT}/tcp"),
-            Some(vec![PortBinding {
-                host_ip: Some("127.0.0.1".to_string()),
-                host_port: Some(host_port.to_string()),
-            }]),
+            Some(bindings),
         )]));
         config.publish_all_ports = Some(false);
     }
@@ -131,17 +158,19 @@ fn loopback_https(host_port: u16) -> impl Fn(&mut HostConfig) + Send + Sync + 's
 
 /// Request for container A: one-shot cert-generate that must exit
 /// 0. Transient in both modes — no network, nothing published.
-fn cert_generate_request(image: &str, mode: Mode) -> ContainerRequest<GenericImage> {
+fn cert_generate_request(
+    image: &str,
+    mode: Mode,
+    host_port: u16,
+) -> ContainerRequest<GenericImage> {
     let (name, tag) = split_image_tag(image);
     GenericImage::new(name, tag)
         // GenericImage methods first (they return Self)...
-        .with_wait_for(WaitFor::exit(
-            ExitWaitStrategy::new().with_exit_code(0),
-        ))
+        .with_wait_for(WaitFor::exit(ExitWaitStrategy::new().with_exit_code(0)))
         // ...then ImageExt methods (they return ContainerRequest).
         .with_cmd(CERT_GENERATE_CMD)
         .with_env_var("KANIDM_DOMAIN", kanidm_domain(mode))
-        .with_env_var("KANIDM_ORIGIN", kanidm_origin(mode))
+        .with_env_var("KANIDM_ORIGIN", kanidm_origin(mode, host_port))
         .with_env_var(KANIDM_TLS_CHAIN.0, KANIDM_TLS_CHAIN.1)
         .with_env_var(KANIDM_TLS_KEY.0, KANIDM_TLS_KEY.1)
         .with_env_var(KANIDM_DB_PATH.0, KANIDM_DB_PATH.1)
@@ -168,7 +197,7 @@ fn server_request(
         .with_wait_for(WaitFor::message_on_stdout(READINESS_MARKER))
         .with_exposed_port(KANIDM_HTTPS_PORT.tcp())
         .with_env_var("KANIDM_DOMAIN", kanidm_domain(mode))
-        .with_env_var("KANIDM_ORIGIN", kanidm_origin(mode))
+        .with_env_var("KANIDM_ORIGIN", kanidm_origin(mode, host_port))
         .with_env_var(KANIDM_TLS_CHAIN.0, KANIDM_TLS_CHAIN.1)
         .with_env_var(KANIDM_TLS_KEY.0, KANIDM_TLS_KEY.1)
         .with_env_var(KANIDM_DB_PATH.0, KANIDM_DB_PATH.1)
@@ -188,7 +217,7 @@ fn server_request(
     // browser can reach the dev Kanidm directly for testing; the
     // app itself still talks to the container over the Docker DNS
     // name in in-container mode.
-    request.with_host_config_modifier(loopback_https(host_port))
+    request.with_host_config_modifier(loopback_https(mode, host_port))
 }
 
 /// Run the two-container flow: cert-generate (A) → extract →
@@ -200,7 +229,7 @@ pub(crate) async fn run(
     network: &str,
     host_port: u16,
 ) -> Result<KanidmServer, Box<dyn std::error::Error + Send + Sync>> {
-    let (chain_pem, key_pem) = generate_certificates(image, mode).await?;
+    let (chain_pem, key_pem) = generate_certificates(image, mode, host_port).await?;
     info!("dev Kanidm certificates generated");
 
     let container = server_request(image, mode, network, host_port, chain_pem.clone(), key_pem)
@@ -235,8 +264,9 @@ pub(crate) async fn run(
 async fn generate_certificates(
     image: &str,
     mode: Mode,
+    host_port: u16,
 ) -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error + Send + Sync>> {
-    let container = cert_generate_request(image, mode)
+    let container = cert_generate_request(image, mode, host_port)
         .with_log_consumer(file_consumer(LogSubfolder::CertGenerate))
         .start()
         .await
@@ -281,12 +311,14 @@ async fn extract_file(
 async fn verify_override_css(
     container: &ContainerAsync<GenericImage>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let seeded = extract_file(container, OVERRIDE_CSS_PATH).await.map_err(|error| {
-        format!(
-            "the dev login-page stylesheet is not correctly seeded at \
+    let seeded = extract_file(container, OVERRIDE_CSS_PATH)
+        .await
+        .map_err(|error| {
+            format!(
+                "the dev login-page stylesheet is not correctly seeded at \
              {OVERRIDE_CSS_PATH} (copy-out failed): {error}"
-        )
-    })?;
+            )
+        })?;
     let seeded = String::from_utf8(seeded)
         .map_err(|error| format!("the seeded override.css is not UTF-8: {error}"))?;
     if !seeded.contains(OVERRIDE_CSS_MARKER) {
@@ -306,10 +338,7 @@ async fn exec_stdout(
     command: &[&str],
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let mut exec = container
-        .exec(
-            ExecCommand::new(command.to_vec())
-                .with_cmd_ready_condition(CmdWaitFor::exit_code(0)),
-        )
+        .exec(ExecCommand::new(command.to_vec()).with_cmd_ready_condition(CmdWaitFor::exit_code(0)))
         .await?;
     Ok(exec.stdout_to_vec().await?)
 }
@@ -357,10 +386,10 @@ async fn recover_account_password(
         );
         tokio::time::sleep(retry_delay(attempt)).await;
     }
-    Err(format!(
-        "recover-account did not succeed after {RETRY_ATTEMPTS} attempts: {last_error}"
+    Err(
+        format!("recover-account did not succeed after {RETRY_ATTEMPTS} attempts: {last_error}")
+            .into(),
     )
-    .into())
 }
 
 /// Extract the password from `recover-account` stdout: scan the
@@ -401,11 +430,7 @@ pub(crate) fn log_dev_credentials(url: &str, credentials: &DevCredentials) {
 /// `localhost`, so hostname verification passes), the in-container
 /// DNS URL otherwise; the temp CA file; REAL certificate
 /// verification. Pure function.
-pub(crate) fn effective_settings(
-    mode: Mode,
-    host_port: u16,
-    ca_path: &str,
-) -> KanidmSettings {
+pub(crate) fn effective_settings(mode: Mode, host_port: u16, ca_path: &str) -> KanidmSettings {
     let url = match mode {
         Mode::Host => format!("https://localhost:{host_port}"),
         Mode::InContainer => "https://kanidm:8443".to_string(),
@@ -414,6 +439,9 @@ pub(crate) fn effective_settings(
         url,
         ca_path: Some(ca_path.to_string()),
         verify_ca: true,
+        // Filled in by dev provisioning once the service-account API
+        // token exists; empty here means "not provisioned yet".
+        api_token: Default::default(),
     }
 }
 
@@ -525,14 +553,25 @@ mod tests {
     #[test]
     fn domain_and_origin_follow_the_mode() {
         assert_eq!(kanidm_domain(Mode::Host), "localhost");
-        assert_eq!(kanidm_origin(Mode::Host), "https://localhost:8443");
+        // Host mode: the origin is the published loopback port (the
+        // effective [kanidm] url), so the OIDC discovery issuer matches
+        // what the app validates and the browser can reach it.
+        assert_eq!(
+            kanidm_origin(Mode::Host, 4001),
+            "https://localhost:4001",
+            "host mode origin is the published loopback port"
+        );
         assert_eq!(kanidm_domain(Mode::InContainer), "kanidm");
-        assert_eq!(kanidm_origin(Mode::InContainer), "https://kanidm:8443");
+        assert_eq!(
+            kanidm_origin(Mode::InContainer, 4001),
+            "https://kanidm:8443",
+            "in-container origin is the Docker DNS name on the container port"
+        );
     }
 
     #[test]
     fn cert_generate_request_sets_cmd_env_and_exit_wait() {
-        let request = cert_generate_request("kanidm/server:1.11.1", Mode::Host);
+        let request = cert_generate_request("kanidm/server:1.11.1", Mode::Host, 4001);
 
         assert_eq!(request.descriptor(), "kanidm/server:1.11.1");
         assert_eq!(
@@ -547,7 +586,7 @@ mod tests {
         );
         assert_eq!(
             env.get("KANIDM_ORIGIN").map(String::as_str),
-            Some("https://localhost:8443")
+            Some("https://localhost:4001")
         );
         assert_eq!(
             env.get("KANIDM_TLS_CHAIN").map(String::as_str),
@@ -582,7 +621,7 @@ mod tests {
 
     #[test]
     fn cert_generate_request_env_follows_in_container_mode() {
-        let request = cert_generate_request("kanidm/server:1.11.1", Mode::InContainer);
+        let request = cert_generate_request("kanidm/server:1.11.1", Mode::InContainer, 4001);
         let env = env_map(&request);
         assert_eq!(env.get("KANIDM_DOMAIN").map(String::as_str), Some("kanidm"));
         assert_eq!(
@@ -644,7 +683,10 @@ mod tests {
         // Port exposure + label.
         assert!(request.expose_ports().contains(&KANIDM_HTTPS_PORT.tcp()));
         assert_eq!(
-            request.labels().get(CONTAINER_LABEL_KEY).map(String::as_str),
+            request
+                .labels()
+                .get(CONTAINER_LABEL_KEY)
+                .map(String::as_str),
             Some("true")
         );
 
@@ -724,13 +766,15 @@ mod tests {
     #[test]
     fn loopback_https_modifier_pins_a_fixed_loopback_binding() {
         let mut config = HostConfig::default();
-        loopback_https(4001)(&mut config);
+        loopback_https(Mode::Host, 4001)(&mut config);
 
         let bindings = config.port_bindings.expect("bindings present");
-        let https = bindings
+        let list = bindings
             .get("8443/tcp")
             .and_then(|binding| binding.as_ref())
-            .and_then(|list| list.first());
+            .expect("8443 binding present");
+        assert_eq!(list.len(), 1, "host mode publishes exactly one port");
+        let https = list.first();
         assert_eq!(
             https.and_then(|binding| binding.host_ip.as_deref()),
             Some("127.0.0.1"),
@@ -742,5 +786,29 @@ mod tests {
             "the HTTPS host port is the configured fixed port"
         );
         assert_eq!(config.publish_all_ports, Some(false));
+    }
+
+    #[test]
+    fn loopback_https_modifier_also_publishes_the_container_origin_port_in_container_mode() {
+        let mut config = HostConfig::default();
+        loopback_https(Mode::InContainer, 4001)(&mut config);
+
+        let bindings = config.port_bindings.expect("bindings present");
+        let list = bindings
+            .get("8443/tcp")
+            .and_then(|binding| binding.as_ref())
+            .expect("8443 binding present");
+        let ports: Vec<Option<&str>> = list
+            .iter()
+            .map(|binding| binding.host_port.as_deref())
+            .collect();
+        assert_eq!(
+            ports,
+            vec![Some("4001"), Some("8443")],
+            "in-container mode publishes the dev port and the container origin port"
+        );
+        assert!(list
+            .iter()
+            .all(|binding| binding.host_ip.as_deref() == Some("127.0.0.1")));
     }
 }

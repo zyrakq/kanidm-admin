@@ -8,11 +8,12 @@
 // trip, and a structured result the UI can render.
 //
 // Kanidm has no bulk API, so this is a fan-out of the same single
-// DELETE routes the proxy already allows. The session token is checked
-// up front (401 envelope, write-privilege precheck -> reauth_required)
-// and per item (mid-loop 401 stops the loop). No local business logic:
-// Kanidm stays the source of truth for whether an entry may be
-// deleted.
+// DELETE routes the proxy already allows. The server-side session is
+// checked up front (401 envelope + cookie clear, write-window precheck
+// -> reauth_required) and per item (mid-loop 401 stops the loop).
+// Upstream calls authenticate with the configured service-account API
+// token (never the session cookie id). No local business logic: Kanidm
+// stays the source of truth for whether an entry may be deleted.
 
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
@@ -21,15 +22,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 
 use super::error_map::map_upstream_error;
 use super::forwarder::ForwardRequest;
-use crate::auth::error::{ApiError, ApiErrorCode};
-use crate::auth::handlers::{cookie_token, expired_response};
-use crate::auth::token::{decode_user_auth_token, is_active, write_privilege};
+use crate::auth::error::ApiError;
+use crate::auth::session::{clear_cookie_error_response, load_session, now_unix};
 use crate::auth::AppState;
-use kanidm_proto::internal::PrivilegesActive;
 
 /// Upper bound on ids per request. The UI sends at most one page of
 /// selections; a much larger batch is almost certainly a bug or abuse.
@@ -115,28 +113,19 @@ pub async fn bulk_delete(
     headers: HeaderMap,
     request: Request,
 ) -> Response {
-    // 1. Session cookie -> token (same 401 envelope as the proxy). Auth
-    //    runs on headers BEFORE the body is buffered or parsed (KA-30),
-    //    so unauthenticated callers never reach the JSON parser.
-    let Some(token) = cookie_token(&headers) else {
-        return expired_response();
+    // 1. Server-side session lookup (same 401 envelope + cookie clear as
+    //    the proxy; may refresh the ID token). Auth runs on headers
+    //    BEFORE the body is buffered or parsed (KA-30), so unauthenticated
+    //    callers never reach the JSON parser.
+    let session = match load_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(error) => return clear_cookie_error_response(error),
     };
-    let Ok(uat) = decode_user_auth_token(token) else {
-        return expired_response();
-    };
-    let now = OffsetDateTime::now_utc();
-    if !is_active(&uat, now) {
-        return expired_response();
-    }
 
-    // 2. Write-privilege precheck: one reauth_required up front so the
+    // 2. Write-window precheck: one reauth_required up front so the
     //    whole batch is covered by a single step-up.
-    if !matches!(write_privilege(&uat, now), PrivilegesActive::True) {
-        return ApiError::new(
-            ApiErrorCode::ReauthRequired,
-            "This operation requires elevated privileges. Re-authenticate to continue.",
-        )
-        .into_response();
+    if !session.write_privilege(now_unix()) {
+        return ApiError::reauth_required().into_response();
     }
 
     // 3. Buffer + parse the JSON payload after auth. Malformed JSON gets
@@ -173,7 +162,7 @@ pub async fn bulk_delete(
         return ApiError::validation_error("ids must not be empty.").into_response();
     }
     if payload.ids.len() > MAX_BULK_IDS {
-        return ApiError::validation_error(&format!(
+        return ApiError::validation_error(format!(
             "Too many ids: {} (max {MAX_BULK_IDS}).",
             payload.ids.len()
         ))
@@ -206,7 +195,9 @@ pub async fn bulk_delete(
             path_and_query: delete_path(kind, id),
             content_type: None,
             body: Default::default(),
-            bearer_token: token.to_string(),
+            // Upstream /v1 calls authenticate with the configured
+            // service-account API token, never the session cookie id.
+            bearer_token: state.api_token.expose().to_string(),
         };
 
         let result = match state.proxy.forward(request).await {
@@ -274,14 +265,11 @@ mod tests {
     use super::super::forwarder::ForwardResponse;
     use super::*;
     use crate::auth::cookie::SESSION_COOKIE_NAME;
-    use crate::auth::ops::test_support::MockAuthOps;
-    use crate::auth::token::test_support::fixture_token;
+    use crate::auth::test_support as auth_ts;
     use crate::proxy::forwarder::test_support::MockForwarder;
     use axum::body::to_bytes;
     use axum::body::Bytes;
-    use kanidm_proto::internal::UatPurpose;
     use std::sync::Arc;
-    use time::{Duration, OffsetDateTime};
     use tower::ServiceExt;
 
     fn response(status: StatusCode, body: &'static [u8]) -> ForwardResponse {
@@ -293,27 +281,15 @@ mod tests {
     }
 
     fn live_token() -> String {
-        let now = OffsetDateTime::now_utc();
-        fixture_token(
-            "idm_admin@example.com",
-            Some(now + Duration::hours(1)),
-            UatPurpose::ReadWrite {
-                expiry: Some(now + Duration::minutes(10)),
-            },
-        )
+        auth_ts::live_write_session_id()
     }
 
     fn readonly_token() -> String {
-        let now = OffsetDateTime::now_utc();
-        fixture_token(
-            "idm_admin@example.com",
-            Some(now + Duration::hours(1)),
-            UatPurpose::ReadOnly,
-        )
+        auth_ts::read_only_session_id()
     }
 
     fn router(forwarder: Arc<MockForwarder>) -> axum::Router {
-        routes().with_state(AppState::new(Arc::new(MockAuthOps::default()), forwarder))
+        routes().with_state(auth_ts::app_state_with_forwarder(forwarder))
     }
 
     fn request(token: &str, body: &str) -> axum::http::Request<axum::body::Body> {
@@ -356,6 +332,9 @@ mod tests {
         assert_eq!(forwarded.path_and_query, "/v1/person/b");
         assert_eq!(forwarded.method, Method::DELETE);
         assert!(forwarded.body.is_empty(), "DELETE must be bodyless");
+        // Upstream bearer is the configured API token, not the session id.
+        assert_eq!(forwarded.bearer_token, auth_ts::TEST_API_TOKEN);
+        assert_ne!(forwarded.bearer_token, live_token());
 
         let body = json_body(response).await;
         assert_eq!(body["deleted"], 2);

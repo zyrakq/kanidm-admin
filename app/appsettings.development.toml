@@ -22,3 +22,17 @@ enabled = true
 # production overlay keep page.enabled = false.
 [customization.page]
 enabled = true
+
+# OIDC callback for the local dev app; the dev container chain
+# provisions the OAuth2 client with exactly this redirect URI and fills
+# client_id / client_secret in at runtime.
+[oidc]
+redirect_uri = "http://localhost:4000/api/auth/oidc/callback"
+# Max write window (1..=3600) for the built-in dev account: idm_admin
+# signs in with a recovered generated password, and Kanidm does not let
+# a generated-password session re-authenticate for the prompt=login
+# step-up (it answers SessionMayNotReauth). A full-hour window keeps dev
+# writes working without a step-up that cannot succeed. Production keeps
+# the base default (600) and real user accounts with password/TOTP/
+# passkey for full step-up.
+write_window_secs = 3600

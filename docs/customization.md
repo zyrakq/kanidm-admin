@@ -28,9 +28,10 @@ The page now requires an authenticated session and a live write window:
   **and** the page is enabled.
 - Every mutating call from the page is wrapped in step-up
   (`authService.withStepUp`): with an expired write window the API answers
-  `403 reauth_required` and the re-authentication modal runs before the
-  request is retried. A missing/expired session answers
-  `401 session_expired` and the SPA returns to sign-in.
+  `403 reauth_required` and the step-up modal starts Kanidm
+  re-authentication (`prompt=login`) in a popup, or a full redirect when the
+  popup is blocked, before the request is retried. A missing/expired session
+  answers `401 session_expired` and the SPA returns to sign-in.
 
 The customizations are applied through the public asset-serving routes and
 the read-only manifest, which are **not** gated by the page flag (see
@@ -39,8 +40,8 @@ below), so disabling the page never removes already-uploaded branding.
 1. Sign in and open the app; click **Design** in the footer (only visible
    when authenticated and `[customization.page] enabled = true`).
 2. Upload a logo and favicon (light and dark variants), upload theme
-   variant stylesheets and pick the active variant per mode — the first
-   mutation in a read-only session asks for re-authentication, and
+   variant stylesheets and pick the active variant per mode — a mutation
+   outside the write window asks for Kanidm re-authentication (step-up), and
    everything is editable right there, no config or restart needed.
 3. When you are done, set `[customization.page] enabled = false` (or leave
    it on, if the page should stay available).
@@ -159,13 +160,15 @@ precheck, in this order:
 - active session without a live write window → `403 reauth_required`
   envelope (the SPA's `withStepUp` modal re-authenticates and retries).
 
-This gate closes the previously unauthenticated write surface. There is
-**no server-side admin-group check**: the trust model is the same as the
-rest of the app — Kanidm ACLs are the sole authorization authority, and
-the app's session/write-window checks are local conveniences in front of
-Kanidm. The manifest returned by `GET /api/customization` stays readable
-when the page is enabled (the login page needs it) and exposes only slot
-and variant metadata, no secrets.
+This gate closes the previously unauthenticated write surface. There is no
+separate authorization model for customization writes: they require the same
+session and write window as the rest of the app, and the session itself comes
+from Kanidm OIDC sign-in behind the admin-group gate (`[oidc] admin_groups`,
+see [Authentication and authorization](authentication.md)). Customization
+files are stored locally by the app (not in Kanidm), so the API token plays
+no role here. The manifest returned by `GET /api/customization` stays
+readable when the page is enabled (the login page needs it) and exposes only
+slot and variant metadata, no secrets.
 
 ## Configuration
 

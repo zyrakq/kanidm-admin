@@ -6,7 +6,6 @@
 // signaling pattern as 'notification-add').
 
 export type ApiErrorCode =
-  | 'invalid_credentials'
   | 'session_expired'
   | 'reauth_required'
   | 'kanidm_unreachable'

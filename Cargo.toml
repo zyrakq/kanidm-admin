@@ -35,6 +35,12 @@ futures-util = { version = "0.3", default-features = false, features = [
     "std",
 ] }
 url = "2"
+# OIDC ID token JWS verification (ES256 via JWK/JWKS set) for
+# auth/oidc.rs. Already in the lock through kanidm_client; used directly.
+compact_jwt = "0.6"
+# PKCE S256 challenge (SHA-256) and CSPRNG verifier/state generation.
+sha2 = "0.11"
+rand = "0.9"
 
 # NOTE: there is no [patch.crates-io] section any more. bisync was yanked
 # from crates.io (all versions, 2026-08-24) and kanidm 1.11.x needed a

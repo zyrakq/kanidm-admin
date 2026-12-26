@@ -29,11 +29,12 @@ use crate::status::{self, StatusAppState};
 ///   GET  /api/health        — liveness probe
 ///   GET  /api/hello         — example JSON endpoint
 ///   GET  /api/status        — Kanidm server version & state for the footer
-///   POST /api/auth/login    — Kanidm password login (sets session cookie)
-///   GET  /api/auth/session  — local session state from the cookie
-///   POST /api/auth/logout   — revoke session, clear cookie
-///   POST /api/auth/reauth   — privilege step-up (refreshes cookie)
-///   GET  /api/auth/profile  — signed-in user plus their Kanidm groups
+///   GET  /api/auth/login    — start OIDC login (302 to the provider)
+///   GET  /api/auth/oidc/callback — OIDC redirect target (sets session cookie)
+///   GET  /api/auth/reauth   — recent-authentication step-up (prompt=login)
+///   GET  /api/auth/session  — server-side session state
+///   GET  /api/auth/profile  — signed-in user plus their OIDC group names
+///   POST /api/auth/logout   — remove session, revoke refresh token, clear cookie
 ///   ANY  /api/kanidm/{*path} — authenticated proxy to the Kanidm server
 ///   GET/PUT/DELETE /api/customization[/{slot}] — customization management
 ///                 (merged by main.rs only when the page flag is on)
@@ -96,11 +97,7 @@ async fn api_not_found() -> Response {
 ///
 /// Any other value has already been rejected by `frontend::start`, which
 /// runs before this in `main`; the disk arm is the safe default.
-pub fn mount_fallback(
-    router: Router,
-    settings: &FrontendSettings,
-    manifest_dir: &Path,
-) -> Router {
+pub fn mount_fallback(router: Router, settings: &FrontendSettings, manifest_dir: &Path) -> Router {
     match settings.effective_serve_from() {
         "embedded" => router.fallback_service(get(embedded_static_handler)),
         _ => router.fallback_service(static_files(settings, manifest_dir)),
@@ -117,17 +114,13 @@ pub fn static_files(settings: &FrontendSettings, manifest_dir: &Path) -> Router 
     let svc = tower::ServiceBuilder::new()
         .layer(axum::middleware::from_fn(no_cache_html))
         .service(
-            ServeDir::new(&public_dir)
-                .fallback(ServeFile::new(public_dir.join("index.html"))),
+            ServeDir::new(&public_dir).fallback(ServeFile::new(public_dir.join("index.html"))),
         );
     Router::new().fallback_service(svc)
 }
 
 /// Add `Cache-Control: no-cache` to `text/html` responses.
-async fn no_cache_html(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
+async fn no_cache_html(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut res = next.run(req).await;
     let is_html = res
         .headers()
@@ -247,7 +240,10 @@ mod tests {
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        assert!(content_type.starts_with("application/json"), "content-type: {content_type}");
+        assert!(
+            content_type.starts_with("application/json"),
+            "content-type: {content_type}"
+        );
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
         assert_eq!(body["error"]["code"], serde_json::json!("not_found"));

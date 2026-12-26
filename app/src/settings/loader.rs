@@ -5,6 +5,7 @@ use serde::Deserialize;
 use super::customization::CustomizationSettings;
 use super::frontend::FrontendSettings;
 use super::kanidm::KanidmSettings;
+use super::oidc::OidcSettings;
 use super::server::ServerSettings;
 #[cfg(feature = "testcontainer")]
 use super::testcontainer::TestcontainerSettings;
@@ -14,6 +15,12 @@ pub struct Settings {
     pub server: ServerSettings,
     pub frontend: FrontendSettings,
     pub kanidm: KanidmSettings,
+    /// Optional: OIDC sign-in and session policy. Every field is
+    /// defaulted so config loading works before container provisioning
+    /// fills the client credentials in; `[oidc]` is validated at startup
+    /// via `OidcSettings::validate`.
+    #[serde(default)]
+    pub oidc: OidcSettings,
     /// Optional: uploaded customization files and theme variants.
     #[cfg(feature = "customization")]
     #[serde(default)]
@@ -63,7 +70,18 @@ impl Settings {
                 Environment::with_prefix("APP")
                     .prefix_separator("_")
                     .separator("__")
-                    .try_parsing(true),
+                    .try_parsing(true)
+                    // Comma-separated list values for the two list-valued
+                    // `[oidc]` keys (APP_OIDC__ADMIN_GROUPS=idm_admins,ops_admins).
+                    // `with_list_parse_key` keeps every other string env
+                    // override a scalar instead of turning it into a
+                    // one-element array; TOML arrays are unaffected. Note
+                    // `try_parsing(true)` parses booleans/integers/floats
+                    // and lowercases boolean-like values (an env value
+                    // literally equal to TRUE/FALSE becomes false/true).
+                    .list_separator(",")
+                    .with_list_parse_key("oidc.admin_groups")
+                    .with_list_parse_key("oidc.scopes"),
             )
             .build()?;
 
@@ -96,8 +114,104 @@ fn validate_app_env(raw: &str) -> Result<&str, ConfigError> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_app_env;
+    use super::{validate_app_env, Settings};
     use config::ConfigError;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    /// Serializes tests that mutate the process environment. Only tests
+    /// in this module that set `APP_*` variables take it; everything else
+    /// uses the injected-env helper in `settings/tests.rs`.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Sets `APP_*` variables for one test and restores the previous
+    /// values (or removes them) on drop, even if the test panics.
+    struct EnvVarGuard {
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvVarGuard {
+        fn set(vars: &[(&'static str, &str)]) -> Self {
+            let mut saved = Vec::with_capacity(vars.len());
+            for (key, value) in vars {
+                saved.push((*key, std::env::var_os(key)));
+                std::env::set_var(key, value);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (key, previous) in self.saved.drain(..).rev() {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn load_parses_comma_separated_oidc_lists_and_keeps_scalars() {
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvVarGuard::set(&[
+            ("APP_OIDC__ADMIN_GROUPS", "idm_admins,ops_admins"),
+            // Non-default order proves the env value is really parsed as
+            // a list instead of falling back to the TOML default.
+            ("APP_OIDC__SCOPES", "profile,openid,groups_name"),
+            ("APP_SERVER__ADDRESS", "127.0.0.1:9999"),
+            ("APP_KANIDM__URL", "https://idm.example.com:8443"),
+            ("APP_OIDC__WRITE_WINDOW_SECS", "900"),
+        ]);
+
+        let settings = Settings::load().expect("settings load with env overrides");
+        assert_eq!(
+            settings.oidc.admin_groups,
+            vec!["idm_admins".to_string(), "ops_admins".to_string()],
+            "APP_OIDC__ADMIN_GROUPS must deserialize as a comma-separated list"
+        );
+        assert_eq!(
+            settings.oidc.scopes,
+            vec![
+                "profile".to_string(),
+                "openid".to_string(),
+                "groups_name".to_string()
+            ],
+            "APP_OIDC__SCOPES must deserialize as a comma-separated list"
+        );
+        // Scalar env overrides still work with the list separator set.
+        assert_eq!(settings.server.address, "127.0.0.1:9999");
+        assert_eq!(settings.kanidm.url, "https://idm.example.com:8443");
+        assert_eq!(settings.oidc.write_window_secs, 900);
+    }
+
+    #[test]
+    fn load_accepts_the_documented_list_env_examples() {
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvVarGuard::set(&[
+            ("APP_OIDC__ADMIN_GROUPS", "idm_admins,ops_admins"),
+            ("APP_OIDC__SCOPES", "openid,profile,groups_name"),
+        ]);
+
+        let settings = Settings::load().expect("settings load with documented env examples");
+        assert_eq!(
+            settings.oidc.admin_groups,
+            vec!["idm_admins".to_string(), "ops_admins".to_string()]
+        );
+        assert_eq!(
+            settings.oidc.scopes,
+            vec![
+                "openid".to_string(),
+                "profile".to_string(),
+                "groups_name".to_string()
+            ]
+        );
+    }
 
     #[test]
     fn app_env_accepts_safe_names() {

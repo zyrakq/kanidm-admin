@@ -80,6 +80,16 @@ instead of using `[kanidm]`. The per-container `enabled` keys select
   in-container mode the SAN is the container DNS name (`kanidm`), so the
   browser shows a certificate warning on the published port — expected for
   the throwaway dev chain.
+
+  The dev server's origin follows the URL the app actually reaches the
+  chain on, because its OIDC discovery document, issuer and endpoints are
+  built from that origin (`KANIDM_ORIGIN`): `https://localhost:4001` in host
+  mode, `https://kanidm:8443` in in-container mode. In in-container mode the
+  container's 8443 is therefore published loopback-only as well, and the
+  browser must resolve the container DNS name for sign-in — add
+  `127.0.0.1 kanidm` to the host's `/etc/hosts` so the OIDC redirect to
+  `https://kanidm:8443/ui/oauth2` reaches the dev server with a matching
+  certificate SAN.
 - **Kanidm mail sender** (`testcontainer.kanidm-mail-sender`) — worker
   container polling Kanidm for outgoing mail and relaying it. No ports are
   published for it.
@@ -99,12 +109,45 @@ instead. Container logs are captured under `logs/testcontainers/`.
 The enablement chain is validated at startup: mailpit requires the mail
 sender, and the mail sender requires kanidm.
 
-To develop against an existing Kanidm instance instead:
+The chain also provisions the app's sign-in. Once Kanidm is ready it creates
+the confidential OAuth2 client `kanidm-admin` (redirect
+`http://localhost:4000/api/auth/oidc/callback`, strict redirect, loopback
+HTTP), the `idm_admins → openid profile groups_name` scope map with the
+consent prompt disabled, and the service account `kanidm-admin-api` in
+`idm_admins` with a read-write API token. The provisioned `client_id`,
+`client_secret`, `redirect_uri` and `api_token` are placed in the effective
+runtime settings, so no manual Kanidm provisioning is needed in dev. Sign-in
+goes through Kanidm's own login page: open `http://localhost:4000`, click
+**Sign in with Kanidm** and use the recovered dev credentials (see above) —
+the app has no password form. Only members of the configured
+`[oidc] admin_groups` (`idm_admins`) get through: a user outside them is
+stopped by Kanidm at the authorization endpoint (the built-in dev `admin`
+account is one of those — it is not in `idm_admins`).
+
+Because a recovered generated-password session cannot re-authenticate at
+Kanidm for step-up (`prompt=login` answers `SessionMayNotReauth`), both dev
+overlays set the maximum write window, `[oidc] write_window_secs = 3600`
+(the base config keeps the 600 s default), so the built-in dev account
+(`idm_admin`) can write for an hour without a step-up that could not
+succeed. Production should use a normal Kanidm account with a user-set
+password/TOTP/passkey for full step-up. See
+[Authentication and authorization](authentication.md#dev-container-mode).
+
+To develop against an existing Kanidm instance instead, register the OAuth2
+client and service account as described in
+[Authentication and authorization](authentication.md#operator-setup) and
+configure the connection:
 
 ```toml
-# app/appsettings.toml (or a local overlay)
+# app/appsettings.local.toml (gitignored) or a local overlay
 [kanidm]
 url = "https://idm.example.com"
+api_token = "..."            # or APP_KANIDM__API_TOKEN
+
+[oidc]
+client_id = "kanidm-admin"
+client_secret = "..."        # or APP_OIDC__CLIENT_SECRET
+redirect_uri = "https://kanidm-admin.example.com/api/auth/oidc/callback"
 
 [testcontainer.kanidm]
 enabled = false
@@ -188,7 +231,11 @@ unprivileged user (uid/gid `10001`). The version tags always carry
 the `v` prefix, matching the git tag. On a manual *Run workflow* dispatch
 a `latest` checkbox (checked by default) controls whether the rolling
 `latest*` tags are refreshed; pushing a version tag always refreshes
-them. Images are amd64; point the container at your
-Kanidm instance by mounting a TOML overlay into `/workspace/app` — there
-is no env-var override for `kanidm.url` (see the release notes for the
-exact command).
+them. Images are amd64; point the container at your Kanidm instance by
+mounting a TOML overlay into `/workspace/app` (or setting the `APP_*`
+environment overrides — list-valued keys such as `APP_OIDC__ADMIN_GROUPS`
+and `APP_OIDC__SCOPES` are comma-separated, for example
+`APP_OIDC__ADMIN_GROUPS=idm_admins,ops_admins`) — the `[kanidm] api_token`
+and the `[oidc]` client settings are required at startup, see
+[Authentication and authorization](authentication.md#operator-setup) and
+[Configuration reference](authentication.md#configuration-reference).

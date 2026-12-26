@@ -1,8 +1,8 @@
 // app/src/proxy/forwarder.rs
 //
 // The single seam the proxy handler talks to Kanidm through. A trait so
-// the handler is unit-testable without a server (mirrors KanidmAuthOps);
-// the production impl is a shared reqwest client with a 30 s timeout.
+// the handler is unit-testable without a server; the production impl is
+// a shared reqwest client with a 30 s timeout.
 // Bodies are buffered (10 MB route limit) which keeps the trait
 // trivially mockable.
 

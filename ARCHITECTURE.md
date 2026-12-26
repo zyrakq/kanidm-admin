@@ -4,9 +4,11 @@
 
 **kanidm-admin** is a full-stack web application for administering a
 [Kanidm](https://github.com/kanidm/kanidm) identity provider. It consists of
-a Rust/Axum backend that authenticates users against Kanidm, owns their
-session in an HttpOnly cookie and reverse-proxies Kanidm API calls, plus a
-TypeScript/Lit SPA frontend served by that same backend.
+a Rust/Axum backend that authenticates users through Kanidm OIDC, owns their
+session in an HttpOnly cookie and reverse-proxies Kanidm API calls with a
+server-side service-account API token, plus a TypeScript/Lit SPA frontend
+served by that same backend. Sign-in, the admin-group gate and the trust
+model are described in [docs/authentication.md](docs/authentication.md).
 
 ## Tech Stack
 
@@ -15,7 +17,7 @@ TypeScript/Lit SPA frontend served by that same backend.
 | Backend | Rust, Axum 0.8, Tokio, tower-http, `kanidm_client` 1.12.4, `roxmltree` (SVG sanitizer) |
 | Frontend | TypeScript, Lit 3, Vite 7, `@lit/localize`, `@lit-labs/router` |
 | Package manager | Bun (frontend), Cargo with `--locked` (backend) |
-| Auth | Kanidm password login → raw Kanidm JWS in the `__Host-kadmin_session` cookie → `whoami`-verified session → step-up write window |
+| Auth | Kanidm OIDC (Authorization Code + PKCE S256, confidential client, ES256 ID-token verification) → opaque `__Host-kadmin_session` cookie + server-side session store → admin-group gate → step-up write window (`min(auth_time, now)` + `write_window_secs`); Kanidm `/v1` calls use a service-account API token |
 
 ## Directory Structure
 
@@ -29,7 +31,7 @@ kanidm-admin/
 │   │   ├── main.rs          # Entry point — bootstrap, config, router wiring, security layers
 │   │   ├── settings.rs      # Settings module root (declares settings/ sections)
 │   │   ├── settings/        # loader.rs, server.rs, frontend.rs, kanidm.rs,
-│   │   │                    #   customization.rs, testcontainer.rs, tests.rs
+│   │   │                    #   oidc.rs, secret.rs, customization.rs, testcontainer.rs, tests.rs
 │   │   ├── frontend.rs      # Serving-mode validation + bun watch (FrontendHandle)
 │   │   ├── frontend_assets.rs # rust-embed container over ui/dist
 │   │   ├── preflight.rs     # CLI dependency checks (e.g. `bun`)
@@ -38,15 +40,17 @@ kanidm-admin/
 │   │   ├── security.rs      # Response security headers + CSP + CSRF middleware
 │   │   ├── status.rs        # GET /api/status — Kanidm probe, cache, version-band resolution
 │   │   ├── auth/            # Session subsystem
-│   │   │   ├── mod.rs       #   AppState (auth ops + forwarder + rate limiter)
-│   │   │   ├── cookie.rs    #   __Host-kadmin_session build/parse (strict)
-│   │   │   ├── token.rs     #   JWS payload decode, expiry, write window (advisory)
-│   │   │   ├── ops.rs       #   KanidmAuthOps trait over kanidm_client
-│   │   │   ├── handlers.rs  #   /api/auth/{login,session,logout,reauth}
-│   │   │   ├── profile.rs   #   /api/auth/profile (whoami + groups)
-│   │   │   ├── ratelimit.rs #   Per-IP / per-account sliding-window limiter
+│   │   │   ├── mod.rs       #   AppState (session store + forwarder + rate limiter)
+│   │   │   ├── oidc.rs      #   OIDC protocol: discovery, PKCE/state/nonce, token exchange, ID-token verification, admin gate
+│   │   │   ├── oidc/test_support.rs # Loopback mock OIDC provider for tests
+│   │   │   ├── cookie.rs    #   __Host-kadmin_session / OIDC state / popup-marker cookie build+parse (strict)
+│   │   │   ├── handlers.rs  #   /api/auth routes: login, OIDC callback, session, logout, reauth
+│   │   │   ├── ops.rs       #   Shared kanidm_client builder (dev/testcontainer provisioning)
+│   │   │   ├── profile.rs   #   /api/auth/profile (identity + group names from the session)
+│   │   │   ├── ratelimit.rs #   Per-IP sliding-window limiter (direct peer address)
+│   │   │   ├── session.rs   #   Server-side session + pending-login store, refresh, write window
 │   │   │   ├── error.rs     #   Uniform JSON error envelope
-│   │   │   └── known_groups.rs # Builtin group UUID → name table for /api/auth/profile
+│   │   │   └── test_support.rs # Shared #[cfg(test)] AppState/session helpers
 │   │   ├── proxy/           # Kanidm API reverse proxy
 │   │   │   ├── handler.rs   #   /api/kanidm/{*path} pipeline
 │   │   │   ├── allowlist.rs #   Target normalization + path/method allowlist
@@ -67,7 +71,7 @@ kanidm-admin/
 │       │   ├── index.css          # Global CSS entry point
 │       │   ├── assets/            # SVG logos (light/dark)
 │       │   ├── features/          # Feature modules (self-contained)
-│       │   │   ├── auth/          # Login form, session indicator, reauth modal, AuthService
+│       │   │   ├── auth/          # Kanidm sign-in form, session indicator, step-up modal + reauth landing, AuthService
 │       │   │   ├── customization/ # /design page, slot cards, theme variant controls
 │       │   │   ├── theme/         # Light/dark theme switching, favicon, theme override loader
 │       │   │   ├── localization/  # i18n (en, ru, es, zh-Hans)
@@ -102,9 +106,9 @@ in dedicated modules:
 
 | Module | Responsibility |
 |---|---|
-| `main.rs` | Bootstrap, load config, validate Kanidm URL, wire state/routers/layers, start server |
+| `main.rs` | Bootstrap, load config, validate the Kanidm URL / `[oidc]` / API-token settings, wire state/routers/layers, start server |
 | `build.rs` | Compile-time frontend build (`bun install --frozen-lockfile` if stale, `bun run build`, skip flag) |
-| `settings.rs` + `settings/` | Layered TOML configuration (`Settings::load()` in `loader.rs`); validates `APP_ENV`; requires an `https` `[kanidm] url` |
+| `settings.rs` + `settings/` | Layered TOML configuration (`Settings::load()` in `loader.rs`); validates `APP_ENV`, the `https` `[kanidm] url`, the `[oidc]` section and `[kanidm] api_token`; secrets redact in `Debug` |
 | `frontend.rs` | Serving-mode validation, `bun watch`, `FrontendHandle` |
 | `frontend_assets.rs` | rust-embed asset container over `ui/dist` |
 | `preflight.rs` | CLI dependency checks (currently: `bun`) |
@@ -112,23 +116,23 @@ in dedicated modules:
 | `routes.rs` | Auth/status API routes, JSON 404 for unknown `/api/*`, disk/embedded SPA fallbacks |
 | `security.rs` | Outermost middleware: CSP + security headers on every response, Origin/`Sec-Fetch-Site` CSRF check on mutating requests, sandbox CSP on `/customization/*` |
 | `status.rs` | `GET /api/status` — cached, non-redirecting Kanidm probe + version-state/band resolution; `kanidmUrl` only for callers with a valid session |
-| `auth/*` | Password login, cookie handling, JWS payload decode, whoami-verified session endpoint, profile, step-up reauth, logout, rate limiting |
-| `proxy/*` | Authenticated reverse proxy to Kanidm: normalized allowlist, write-window precheck, forwarding, error mapping, bulk delete |
+| `auth/*` | OIDC sign-in (Authorization Code + PKCE, discovery, ID-token verification), admin-group gate, server-side session store, cookie handling, session/profile endpoints, step-up reauth, logout, rate limiting |
+| `proxy/*` | Authenticated reverse proxy to Kanidm: normalized allowlist, session + write-window precheck, forwarding with the service-account API token, error mapping, bulk delete |
 | `customization/*` | Feature-gated branding/theme subsystem: public serving + manifest, authenticated management routes, SVG sanitizer, filesystem store |
-| `testcontainer/*` | Feature-gated ephemeral dev chain (Kanidm, mail sender, Mailpit) over Docker |
+| `testcontainer/*` | Feature-gated ephemeral dev chain (Kanidm, mail sender, Mailpit) over Docker; provisions the dev OAuth2 client and API service account |
 
 `main.rs` sequence:
 
 1. Load `.env` (dotenvy), init tracing/logging
 2. Load settings (`Settings::load()`; `APP_ENV` defaults to `development` and is validated as `[A-Za-z0-9_-]{1,64}`)
 3. Start frontend (`frontend::start`): validate serving mode, optionally spawn `bun watch`
-4. With the `testcontainer` feature, optionally start the dev container chain and take its `[kanidm]` settings; otherwise use the configured settings
-5. Validate `[kanidm] url` (must be `https`; startup error otherwise); warn if `verify_ca = false`
-6. Build `AppState` (auth ops + forwarder + rate limiter), the status probe, and (feature-gated) the customization store
+4. With the `testcontainer` feature, optionally start the dev container chain and take its provisioned `[kanidm]` and `[oidc]` settings (including the OAuth2 client and API token); otherwise use the configured settings
+5. Validate `[kanidm] url` (must be `https`), `[oidc]` and `[kanidm] api_token` (startup errors name the offending key); warn if `verify_ca = false`
+6. Build `AppState` (OIDC client + session store + forwarder + rate limiter), the status probe, and (feature-gated) the customization store
 7. Bind a `TcpListener` on `settings.server.address`; warn when a non-loopback address is bound over plain HTTP
 8. Build the router: API routes + customization serving router (and management router when `customization.page.enabled`), then mount the SPA fallback (disk `ServeDir` or embedded handler)
 9. Install layers: 60 s request timeout (→ 408), 256 concurrent requests, then the security middleware outermost
-10. Serve via `axum::serve` with `ConnectInfo` (the rate limiter keys on the peer address)
+10. Serve via `axum::serve` with `ConnectInfo` (the rate limiter keys on the direct peer address; `X-Forwarded-For` is not trusted)
 
 ### Frontend Features
 
@@ -137,18 +141,38 @@ Each feature is self-contained under `src/features/<name>/` with
 
 #### `auth`
 
-- **`AuthService`** — app-level session state; talks to `/api/auth/login`,
-  `/api/auth/session`, `/api/auth/profile`, `/api/auth/reauth` and
-  `/api/auth/logout`. Exposes `withStepUp()` which opens the reauth modal
-  on `403 reauth_required` and retries the wrapped write. `signOut()` only
-  resets local state after the server logout succeeds (a 401 counts as
-  already signed out); a failed logout propagates so the UI stays signed in.
-- **`<login-form>`** — username/password sign-in form on the welcome page
-- **`<reauth-modal>`** — step-up re-authentication prompt (password)
+- **`AuthService`** — app-level session state; navigates to
+  `/api/auth/login` for sign-in and talks to `/api/auth/session`,
+  `/api/auth/profile`, `/api/auth/reauth` and `/api/auth/logout`.
+  Exposes `withStepUp()` which, on `403 reauth_required`, opens the
+  step-up modal and then starts the Kanidm re-authentication flow
+  (`window.open('/api/auth/reauth?popup=1')`; a blocked popup falls back
+  to a full redirect to `/api/auth/reauth?return_to=…`), refreshes the
+  session to pick up the new `writeUntil` and retries the wrapped write.
+  On `auth-session-expired` from the HTTP client it navigates a protected
+  page to `/api/auth/login?return_to=<current>` (or resets state on `/`).
+  `signOut()` only resets local state after the server logout succeeds (a
+  401 counts as already signed out); a failed logout propagates so the UI
+  stays signed in.
+- **`<login-form>`** — welcome-page sign-in: a "Sign in with Kanidm"
+  button that navigates the browser to `/api/auth/login?return_to=…`,
+  plus localized handling of the `?login_error=<code>` result that the
+  backend redirects back with (`not_admin`, `access_denied`,
+  `state_expired`, `auth_failed`); the code is removed from the address
+  bar after it is shown. There is no username/password form.
+- **`<reauth-modal>`** — step-up prompt ("Elevated access required") that
+  explains that a recent sign-in is needed and asks the service to run
+  the Kanidm re-authentication; cancel returns to the original error.
+- **`<reauth-complete>`** — public landing page for the step-up outcome
+  (`/reauth-complete?ok=1` or `?error=…`): posts
+  `{type: 'kanidm-reauth', ok, error}` to the opener (same origin) and
+  closes, or replaces the location with `/` / `/?login_error=auth_failed`
+  when opened without a popup.
 - **`<session-indicator>`** — signed-in user + sign-out control
-- The raw Kanidm JWS never reaches JavaScript state: it lives only in the
-  `HttpOnly` cookie and the backend's response bodies carry derived JSON
-  (`user`, `sessionExpiresAt`, `writeUntil`).
+- No token ever reaches JavaScript state: the cookie is an opaque session
+  id and the backend's response bodies carry derived JSON (`user`,
+  `sessionExpiresAt`, `writeUntil`, group names); the refresh token,
+  access token, ID token, client secret and API token stay server-side.
 
 #### `customization`
 
@@ -189,7 +213,7 @@ Each feature is self-contained under `src/features/<name>/` with
 - **`<footer-info>`** — polls `GET /api/status` every 30s and renders a status dot; shows the **Design** footer link only when authenticated **and** the customization page is enabled
 - **`<version-banner>`** — dismissable compatibility banner: amber for `version_warning`, red for `version_conflict`, hidden otherwise
 - **`shared/services/http-client.ts`** — API fetch wrapper: parses the uniform error envelope, handles `401 session_expired` (drop to signed-out) and surfaces `403 reauth_required` to `withStepUp`
-- **`shared/access/section-access.ts`** — maps the profile's Kanidm groups to visible sections. **Cosmetic only:** the app has no server-side admin-group gate; Kanidm ACLs remain the sole authorization authority. A user who can call an endpoint through the proxy still needs the underlying Kanidm permission, regardless of what the SPA shows.
+- **`shared/access/section-access.ts`** — maps the profile's Kanidm group names (from the ID token, via the session) to visible sections. Sign-in itself is gated server-side by `[oidc] admin_groups`; section visibility is a UI hint, while proxied API calls run with the service-account API token. A section visible to the user can still fail if the service account lacks the underlying Kanidm privilege, and the reverse (see [docs/authentication.md](docs/authentication.md#authorization-admin-role-gate-and-trust-boundary)).
 
 ### Kanidm Compatibility Model
 
@@ -215,36 +239,73 @@ versions the band claims to cover, and only then widen
 ### Authentication Flow
 
 ```
-Welcome page → <login-form> → AuthService.signIn(username, password)
-  → POST /api/auth/login  {username, password}
-     → rate limit (20/min per client IP + 10/min per normalized username)
-     → Kanidm password auth (kanidm_client)
-       → success: JWS stored in Set-Cookie: __Host-kadmin_session=…
-         (HttpOnly; Secure; SameSite=Strict; Path=/; no Domain)
-         response body: derived session view (user, sessionExpiresAt, writeUntil)
-       → failure: uniform invalid_credentials envelope (no user-exists oracle)
-  → AuthService fetches GET /api/auth/profile (whoami + groups) → section gating
+Sign-in (full browser navigation; no password form)
+  Welcome page → <login-form> "Sign in with Kanidm"
+    → navigate to GET /api/auth/login?return_to=<current local path>
+       → rate limit (direct peer IP: 30/60 s login, 30/60 s reauth,
+         60/60 s callback; 429 carries Retry-After)
+       → create pending login (state, nonce, PKCE S256 verifier, return_to)
+         + Set-Cookie __Host-kadmin_oidc_state=…
+           (HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600)
+       → 302 to discovery authorization_endpoint
+         (response_type=code, client_id, redirect_uri, scope, state, nonce,
+          code_challenge, code_challenge_method=S256; no prompt)
+       → Kanidm login page → 303 GET /api/auth/oidc/callback?code&state
+       → consume pending entry + state cookie (the state cookie is cleared on
+         every callback outcome except a 429, which leaves it for a retry)
+         → token exchange at the token endpoint (HTTP Basic client auth,
+           PKCE verifier; no redirects followed; response size-capped)
+         → verify the ID token JWS (ES256 via JWKS): iss, aud, exp, iat,
+           nonce, azp; discovery endpoints https + same-origin
+         → admin gate: `groups` claim group names ∩ [oidc] admin_groups
+           (default idm_admins), case-insensitive; a realm-suffixed value
+           must match the realm in preferred_username; UUID-shaped values
+           ignored; non-members → 302 /?login_error=not_admin
+         → create the server-side session (identity, groups, write_until
+           = min(auth_time, now) + write_window_secs — None without
+           auth_time, refresh token, id_token_exp), dropping any prior
+           session id the request carried
+         → Set-Cookie __Host-kadmin_session=<opaque id>
+           (HttpOnly; Secure; SameSite=Strict; Path=/; no Domain)
+         → 302 return_to (validated safe local path)
+       → failure → 302 /?login_error=<code> (access_denied / state_expired /
+         auth_failed); popup step-up failures land on
+         /reauth-complete?error=<code> instead (see Write actions)
 
 Every subsequent /api/* call
-  → browser sends the cookie automatically; no token in JS state
+  → browser sends the opaque session cookie; no token in JS state
+  → backend resolves the server-side session; when the ID token is about to
+    expire it runs the refresh grant, verifies the new ID token and re-checks
+    the admin gate (membership loss deletes the session)
+    → refresh rejected by the provider → 401 session_expired + cookie clear
+    → refresh transport failure → keep the session until session_max_age_secs
+    → now >= session_expires_at → 401 session_expired + cookie clear
 
 GET /api/auth/session
-  → decode cookie token locally, then re-validate it at Kanidm (`whoami`)
-     → accepted: 200 + derived session view
-     → rejected/expired: 401 session_expired + cookie clear
-     → Kanidm unreachable: 502 kanidm_unreachable (cookie kept)
+  → session required → 200 {user, sessionExpiresAt, writeUntil}
+  → no valid session → 401 session_expired + cookie clear
+
+GET /api/auth/profile
+  → session required → 200 {user, groups} (group names from the ID token)
 
 Write actions (proxy writes, customization mutations)
-  → API answers 403 reauth_required when the session has no live write window
+  → 403 reauth_required when the session has no live write window
   → SPA wraps the call in withStepUp → <reauth-modal>
-  → POST /api/auth/reauth {password}  (20/min per IP + 20/min per user id)
-     → Kanidm re-auth with the current token → refreshed JWS cookie,
-       same session id, new write window
+  → GET /api/auth/reauth?popup=1 (or ?return_to=… on the blocked-popup
+    fallback) → the OIDC flow with prompt=login → Kanidm re-authenticates
+    → fresh auth_time; the popup lands on /reauth-complete?ok=1 and
+    postMessages the opener, which refreshes the session and retries
+    → a popup start sets the short-lived __Host-kadmin_oidc_popup marker
+      cookie (HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600), so any
+      popup failure — including one before the pending entry resolves —
+      lands on /reauth-complete?error=<code> instead of the full app
+    → the completed step-up replaces the prior server-side session (its id
+      is removed)
 
-POST /api/auth/logout
-  → revoke the session at Kanidm first (GET /v1/logout)
-  → success: clear cookie, 204; Kanidm unreachable: 502 and cookie KEPT
-     (the SPA only resets local state after server success)
+POST /api/auth/logout (CSRF-protected)
+  → delete the current app session server-side, best-effort revoke its
+    refresh token at Kanidm, always clear the cookie, 200 {"ok":true};
+    other browsers' sessions and the Kanidm SSO session are untouched
 
 CSRF: mutating requests with `Origin` must match `Host` (or the first
 `X-Forwarded-Host`); `Sec-Fetch-Site`, when present, must be
@@ -255,23 +316,23 @@ same-origin/none; headers absent → allowed (non-browser clients).
 
 ```
 ANY /api/kanidm/{*path}
-  1. cookie → token (missing/malformed/expired → 401 session_expired + cookie clear)
-  2. decode JWS payload locally (unverified; advisory, fail-safe — Kanidm
-     re-verifies every forwarded call)
-  3. parse + normalize the upstream target, THEN allowlist:
+  1. session cookie → server-side session (missing/unknown/expired →
+     401 session_expired + cookie clear)
+  2. parse + normalize the upstream target, THEN allowlist:
        - allow /v1/* and /scim/v1/* (all methods); /ui/images/* (GET/HEAD)
        - reject dot-segment traversal, `//`, backslash, control chars,
          %2f/%5c, and anything that would change the origin → 403
        - forward exactly the normalized path+query, never the raw string
-  4. write-window precheck (PrivilegesActive::True) for POST/PUT/PATCH/DELETE
+  3. write-window precheck (write_until) for POST/PUT/PATCH/DELETE
      and the state-changing GET endpoints `_credential/_update_intent[/<ttl>]`
      and `_message/_send_test` → 403 reauth_required before any upstream call
-     (advisory: Kanidm re-enforces ACLs; read-only `_` GETs stay allowed)
-  5. buffer request body (10 MB cap → 413 envelope)
-  6. forward with the user's bearer token, Content-Type verbatim,
-     normalized path+query; upstream reqwest client: 30 s timeout,
-     redirects NOT followed, TLS per [kanidm] settings
-  7. response: 2xx passthrough (status + content-type + body);
+     (read-only `_` GETs stay allowed)
+  4. buffer request body (10 MB cap → 413 envelope)
+  5. forward with `Authorization: Bearer <[kanidm] api_token>` — the session
+     cookie is never sent upstream — Content-Type verbatim, normalized
+     path+query; upstream reqwest client: 30 s timeout, redirects NOT
+     followed, TLS per [kanidm] settings
+  6. response: 2xx passthrough (status + content-type + body);
      non-2xx mapped to the uniform error envelope with upstream text capped
      at 200 chars; upstream 401 → session_expired + cookie clear;
      body read capped at 32 MiB; transport failure → 502 kanidm_unreachable
@@ -283,7 +344,11 @@ POST /api/bulk-delete
 ```
 
 Server-wide limits (outermost layers): 60 s request timeout (408), 256
-concurrent requests, security headers + CSRF on every response.
+concurrent requests, security headers + CSRF on every response. The OIDC
+entry points carry per-peer-IP sliding-window limits — login 30/60 s,
+reauth 30/60 s, callback 60/60 s, answering `429` with `Retry-After` — and
+key on the direct peer address (no `X-Forwarded-For` trust), so behind a
+TLS-terminating reverse proxy all clients share one bucket.
 
 ### Customization Subsystem
 
@@ -360,7 +425,7 @@ ThemeController (in any component)
 
 | Service | Integration |
 |---|---|
-| Kanidm | Identity provider administered by this app; password auth, `whoami`, and a reverse proxy of Kanidm API calls with the user's bearer token (`/api/kanidm/*`) |
+| Kanidm | Identity provider administered by this app; OIDC sign-in (discovery, Authorization Code + PKCE, ID-token verification, admin-group check) and a reverse proxy of Kanidm API calls (`/api/kanidm/*`) authenticated with the configured service-account API token |
 | GitHub | External links in footer |
 
 ## Configuration
@@ -376,7 +441,10 @@ ThemeController (in any component)
 | `app/ui/.prettierrc` | Prettier (semicolons, single quotes, trailing commas) |
 
 Key runtime settings: `server.address` (default `0.0.0.0:4000`, plain HTTP),
-`kanidm.url` (must be `https`), `kanidm.ca_path`/`verify_ca`,
+`kanidm.url` (must be `https`), `kanidm.ca_path`/`verify_ca`/`api_token`,
+the `[oidc]` section (`client_id`, `client_secret`, `redirect_uri`,
+`admin_groups`, `scopes`, `write_window_secs`, `session_max_age_secs` —
+see [docs/authentication.md](docs/authentication.md#configuration-reference)),
 `frontend.serve_from` (`disk`/`embedded`) and `frontend.watch`,
 `testcontainer.*` (see [docs/containers.md](docs/containers.md#settings)),
 `customization.*` (see [docs/customization.md](docs/customization.md#configuration)).
@@ -442,6 +510,10 @@ are validated as semver.
 - Whether kanidm-admin will eventually need any local persistent storage
   beyond the customization store (settings, audit log) is deferred until a
   concrete need arises.
-- The trust model (Kanidm ACLs as the only authorization authority) is
-  intentional; a server-side admin-group gate would be defense in depth
-  (tracked in SECURITY_AUDIT.md as KA-22, documented by design).
+- Per-user Kanidm API authorization is blocked on upstream Kanidm accepting
+  OAuth2 access tokens on `/v1`
+  ([kanidm#2544](https://github.com/kanidm/kanidm/issues/2544)); until then
+  the console acts as its service-account API token and the admin-group gate
+  is the user-level authorization check. Revisit when upstream lands.
+- The session store is in-memory and single-process; running several
+  replicas needs shared session state or sticky sessions.
